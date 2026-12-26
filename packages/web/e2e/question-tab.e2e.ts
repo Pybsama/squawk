@@ -261,7 +261,7 @@ const viewSample = `(() => {
   const card = document.querySelector(${JSON.stringify(VIEW_CARD)});
   if (!view || !card || document.fonts.status !== 'loaded') return null;
   const context = view.querySelector('[data-slot="ask-context"]');
-  const control = card.querySelector('[data-slot="ask-question"] button:not(:disabled)');
+  const control = card.querySelector('[data-slot="ask-question"] [role="option"]:not(:disabled)');
   const header = document.querySelector('[data-slot="run-tabs"]');
   const box = (el) => { const r = el.getBoundingClientRect(); return { top: Math.round(r.top), bottom: Math.round(r.bottom) } };
   return {
@@ -292,9 +292,9 @@ function shootBothThemes(name: string) {
 
 /** Pick the first option of the view's question and send it. */
 function answerFromView(scope: string) {
-  browser.waitForFunction(`document.querySelector('${scope} [data-slot="ask-question"] button') !== null`)
-  const label = browser.evaluate(`document.querySelector('${scope} [data-slot="ask-question"] button').textContent.trim()`) as string
-  browser.click(`${scope} [data-slot="ask-question"] button`)
+  browser.waitForFunction(`document.querySelector('${scope} [data-slot="ask-question"] [role="option"]') !== null`)
+  const label = browser.evaluate(`document.querySelector('${scope} [data-slot="ask-question"] [role="option"]').textContent.trim()`) as string
+  browser.click(`${scope} [data-slot="ask-question"] [role="option"]`)
   browser.evaluate(`(() => {
     const send = [...document.querySelectorAll('${scope} [data-slot="ask-footer"] button')].find(el => el.textContent.trim().startsWith('Answer'));
     if (send && !send.disabled) send.click();
@@ -320,17 +320,21 @@ function chooseInSession() {
   browser.click(`${PINNED} [data-slot="ask-add-comment"]`)
   browser.waitForFunction(`document.querySelector('${PINNED} [data-slot="ask-additional-comment"]') !== null`)
   browser.fill(`${PINNED} [data-slot="ask-additional-comment"]`, COMMENT)
-  const option = `${PINNED} [data-slot="ask-options"] > button:nth-of-type(2)`
-  const label = browser.evaluate(`document.querySelector('${option}').firstElementChild.textContent.trim()`) as string
+  const option = `${PINNED} [data-slot="ask-options"] > [role="option"]:nth-of-type(2)`
+  const clickedLabel = browser.evaluate(`document.querySelector('${option}').firstElementChild.textContent.trim()`) as string
   browser.click(option)
-  expect(pressedOptions(PINNED)).toEqual([label])
-  return label
+  expect(pressedOptions(PINNED)).toEqual([clickedLabel])
+  browser.press('ArrowUp')
+  browser.press('Enter')
+  const expectedLabel = browser.evaluate(`document.querySelector('${PINNED} [data-slot="ask-options"] > [role="option"]:nth-of-type(1)').firstElementChild.textContent.trim()`) as string
+  expect(pressedOptions(PINNED)).toEqual([expectedLabel])
+  return expectedLabel
 }
 
 /** The labels of the pressed options in `scope`'s question, once one is pressed. */
 function pressedOptions(scope: string) {
   return browser.waitForValue(`(() => {
-    const pressed = [...document.querySelectorAll('${scope} [data-slot="ask-options"] > button[aria-pressed="true"]')];
+    const pressed = [...document.querySelectorAll('${scope} [data-slot="ask-options"] > [role="option"][aria-selected="true"]')];
     return pressed.length > 0 ? pressed.map(el => el.firstElementChild.textContent.trim()) : null;
   })()`, (value): value is string[] => Array.isArray(value), { failure: `no option is chosen in ${scope}` })
 }
@@ -356,6 +360,20 @@ function selected(id: string, text: string) {
   settleVisual(browser, VIEW, { idle: true })
   expect(browser.count(STRIP)).toBe(1)
   expect(browser.count(VIEW)).toBe(1)
+}
+
+/** Before navigation (index -1) the list itself owns the only visible outline. */
+function expectOnlyAnswerOutline(selector: string, index: number) {
+  browser.waitForFunction(`matchMedia('(forced-colors: active)').matches && (() => {
+    const list = document.querySelector('${selector}')
+    const rows = [...list.querySelectorAll('[role="option"]')]
+    const target = ${index} === -1 ? list : rows[${index}]
+    return list.matches(':focus-visible') && target && [list, ...rows].every(element => {
+      const style = getComputedStyle(element)
+      const visible = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0 && style.outlineColor !== 'rgba(0, 0, 0, 0)'
+      return element === target ? visible && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 : !visible
+    })
+  })()`)
 }
 
 describe('the Needs you tab', () => {
@@ -536,7 +554,7 @@ describe('the Needs you tab', () => {
     routeShown(WAITING)
   })
 
-  it('answers a live question from the whole-page view at 1440 px with the side pane off', () => {
+  it('answers a live question from the whole-page view at 1440 px with the side pane off', async () => {
     open(livePage, 1440, 900, 'off')
     browser.waitForFunction(`document.querySelector(${JSON.stringify(PINNED)}) !== null`)
     expect(browser.count(`${needsYouTab(livePage)} [data-tone="pending"]`)).toBe(1)
@@ -549,9 +567,35 @@ describe('the Needs you tab', () => {
     expect(browser.count(SESSION)).toBe(0)
     expect(browser.evaluate(`document.querySelector('${needsYouTab(livePage)}').getAttribute('aria-current')`)).toBe('page')
     shootBothThemes('question-1440-pane-off')
-    const label = answerFromView(VIEW)
+    const list = `${VIEW} [data-slot="ask-options"]`
+    const first = `${list} [role="option"]`
+    const label = browser.evaluate(`document.querySelector('${first}').firstElementChild.textContent.trim()`) as string
+    browser.evaluate(`document.querySelector('${list}').focus()`)
+    browser.press('Tab')
+    browser.press('Shift+Tab')
+    const outline = `getComputedStyle(document.querySelector('${list}')).outlineColor`
+    browser.waitForFunction(`document.querySelector('${list}').matches(':focus-visible') && ${outline} !== 'rgba(0, 0, 0, 0)'`)
+    await browser.withOwnPage(async ({ sessionId }, request) => {
+      const features = [{ name: 'forced-colors', value: 'active' }]
+      await request('Emulation.setEmulatedMedia', { features }, sessionId)
+      try {
+        expectOnlyAnswerOutline(list, -1)
+        browser.press('ArrowDown')
+        expectOnlyAnswerOutline(list, 0)
+        browser.press('ArrowDown')
+        expectOnlyAnswerOutline(list, 1)
+      } finally {
+        await request('Emulation.setEmulatedMedia', { features: [] }, sessionId)
+      }
+    })
+    browser.press('ArrowUp')
+    browser.waitForFunction(`${outline} === 'rgba(0, 0, 0, 0)' && getComputedStyle(document.querySelector('${first}')).boxShadow !== 'none'`)
+    browser.press('Enter')
     routeShown(livePage)
     browser.waitForFunction(`[...document.querySelectorAll('[data-slot="user-bubble"]')].some(el => el.textContent.includes(${JSON.stringify(label)}))`)
+    browser.press('Enter')
+    browser.waitForStable(`window.__cezIdle === true`, { holdMs: 200 })
+    expect(browser.evaluate(`[...document.querySelectorAll('[data-slot="user-bubble"]')].filter(el => el.textContent.includes(${JSON.stringify(label)})).length`)).toBe(1)
     expect(browser.evaluate(`localStorage.getItem('cez-side-tab')`)).toBeNull()
   })
 
@@ -680,13 +724,15 @@ describe('the Needs you tab', () => {
       const [tag, heading] = start.children; return { stacked: tag.getBoundingClientRect().bottom <= heading.getBoundingClientRect().top + 1,
         startsTheRow: Math.round(heading.getBoundingClientRect().left) === Math.round(start.getBoundingClientRect().left) } })()`))
       .toEqual({ stacked: true, startsTheRow: true })
-    expect(browser.evaluate(`(() => { const view = document.querySelector('${VIEW}'); view.scrollTop = view.scrollHeight;
+    browser.evaluate(`(() => { const view = document.querySelector('${VIEW}'); view.scrollTop = view.scrollHeight })()`)
+    const endFacts = browser.waitForValue<Record<string, boolean | number>>(`(() => { const view = document.querySelector('${VIEW}');
       const footer = view.querySelector('[data-slot="ask-footer"]').getBoundingClientRect();
       const last = [...view.querySelectorAll('[data-slot="ask-options"] > *')].at(-1).getBoundingClientRect();
       const card = view.querySelector('[data-slot="ask-card"]').getBoundingClientRect();
       return { scrolled: view.scrollTop > 0, lastAboveFooter: last.bottom <= footer.top + 1, cardInView: card.bottom <= innerHeight + 1,
-        footerInView: footer.bottom <= innerHeight + 1, windowScroll: Math.round(document.scrollingElement.scrollTop) } })()`))
-      .toEqual({ scrolled: true, lastAboveFooter: true, cardInView: true, footerInView: true, windowScroll: 0 })
+        footerInView: footer.bottom <= innerHeight + 1, windowScroll: Math.round(document.scrollingElement.scrollTop) } })()`, facts =>
+      Boolean(facts.scrolled && facts.lastAboveFooter && facts.cardInView && facts.footerInView && facts.windowScroll === 0))
+    expect(endFacts).toEqual({ scrolled: true, lastAboveFooter: true, cardInView: true, footerInView: true, windowScroll: 0 })
     shootBothThemes('question-390-end')
     // The phone card's one-row header and footer, with touch-sized controls and no overflow.
     expect(browser.evaluate(`(() => {
@@ -752,6 +798,24 @@ describe('the Needs you tab', () => {
         typedLineAboveFooter: area.getBoundingClientRect().bottom <= footer.top + 1 };
     })()`, undefined, VIEW)).toEqual({ scrolled: true, footerInView: true, sendShown: true, typedLineAboveFooter: true })
     shootBothThemes('question-reply-390x500')
+  })
+
+  it('keeps the marked last answer visible after arrow navigation in a tall phone list', () => {
+    open(STEPPED, 390, 500, 'off', 'needs-you')
+    browser.waitForFunction(`document.querySelector('${VIEW} [data-slot="ask-options"]') !== null`)
+    const visibleLastRow = `(() => {
+      const view = document.querySelector('${VIEW}');
+      const footer = view?.querySelector('[data-slot="ask-footer"]');
+      const last = view?.querySelector('[data-slot="ask-options"] [role="option"]:last-child');
+      if (!view || !footer || !last) return null;
+      const viewBox = view.getBoundingClientRect(), footerBox = footer.getBoundingClientRect(), rowBox = last.getBoundingClientRect();
+      const top = Math.max(viewBox.top, 0), bottom = Math.min(viewBox.bottom, innerHeight, footerBox.top);
+      return { inside: rowBox.top >= top - 1 && rowBox.bottom <= bottom + 1, marked: last.getAttribute('data-marked') === 'true' };
+    })()`
+    expect(browser.waitForValue<{ inside: boolean; marked: boolean } | null>(visibleLastRow, value => value?.inside === false)).toMatchObject({ inside: false })
+    browser.evaluate(`document.querySelector('${VIEW} [data-slot="ask-options"]')?.focus({ preventScroll: true })`)
+    browser.press('ArrowUp')
+    expect(browser.waitForValue<{ inside: boolean; marked: boolean } | null>(visibleLastRow, value => value?.inside === true && value.marked)).toEqual({ inside: true, marked: true })
   })
 
   it('shows the new step after Next at 390 px: the page shows the question first and scrolls to the footer', () => {

@@ -73,9 +73,46 @@ describe('jumpLabel (#1495)', () => {
 })
 
 describe('firstAnswerControl (#1495)', () => {
+  it.each(['listbox', 'button', 'textarea'] as const)('skips an unusable %s and finds the next usable answer', (kind) => {
+    const host = document.createElement('div')
+    const make = (tabIndex: number) => {
+      if (kind === 'listbox') {
+        const list = document.createElement('div')
+        list.dataset.slot = 'ask-options'
+        list.tabIndex = tabIndex
+        return list
+      }
+      const group = document.createElement('div')
+      group.dataset.slot = 'ask-question'
+      const control = document.createElement(kind)
+      control.tabIndex = tabIndex
+      group.append(control)
+      return group
+    }
+    const first = make(-1)
+    const second = make(0)
+    host.append(first, second)
+    expect(firstAnswerControl(host)).toBe(kind === 'listbox' ? second : second.firstElementChild)
+  })
+
+  it('skips controls inside inert ancestors for every candidate type', () => {
+    for (const kind of ['listbox', 'button', 'textarea'] as const) {
+      const host = document.createElement('div')
+      const wrapper = document.createElement('div')
+      wrapper.setAttribute('inert', '')
+      const group = document.createElement('div')
+      group.dataset.slot = kind === 'listbox' ? 'ask-options' : 'ask-question'
+      const candidate = document.createElement(kind === 'listbox' ? 'div' : kind)
+      group.append(candidate)
+      wrapper.append(group)
+      host.append(wrapper)
+      expect(firstAnswerControl(host)).toBe(host)
+    }
+  })
+
   it('picks the first chip', () => {
     renderCard(ask(), () => {})
-    expect(firstAnswerControl(card())).toBe(screen.getByRole('button', { name: 'First' }))
+    expect(firstAnswerControl(card())).toBe(screen.getByRole('listbox', { name: /Which/ }))
   })
 
   it('picks the textarea of an open question', () => {
@@ -83,9 +120,23 @@ describe('firstAnswerControl (#1495)', () => {
     expect(firstAnswerControl(card()).tagName).toBe('TEXTAREA')
   })
 
+  it('falls back to the card when the listbox is inert', () => {
+    renderCard(ask())
+    const listbox = screen.getByRole('listbox', { name: /Which/ })
+    listbox.setAttribute('inert', '')
+    expect(firstAnswerControl(card())).toBe(card())
+  })
+
+  it('falls back to the card when the listbox is disabled', () => {
+    renderCard(ask())
+    const listbox = screen.getByRole('listbox', { name: /Which/ })
+    listbox.setAttribute('tabindex', '-1')
+    expect(firstAnswerControl(card())).toBe(card())
+  })
+
   it('picks the first chip on a supervised card and falls back to the card when readOnly', () => {
     renderCard(ask({ routedToParent: true }))
-    expect(firstAnswerControl(card())).toBe(screen.getByRole('button', { name: 'First' }))
+    expect(firstAnswerControl(card())).toBe(screen.getByRole('listbox', { name: /Which/ }))
     cleanup()
     render(withRunners(
       <MemoryRouter>
@@ -103,7 +154,7 @@ describe('firstAnswerControl (#1495)', () => {
     expect(pinnedAnswerControl(document.body)).toBeNull()
     cleanup()
     renderCard(ask())
-    expect(pinnedAnswerControl(document.body)).toBe(screen.getByRole('button', { name: 'First' }))
+    expect(pinnedAnswerControl(document.body)).toBe(screen.getByRole('listbox', { name: /Which/ }))
   })
 })
 
@@ -119,7 +170,7 @@ describe('pinnedAskFocus (#1495)', () => {
   it('focuses only the pinned card of the ask it was made for', () => {
     renderPinned('q2')
     expect(pinnedAskFocus('q1', () => true)(document.body)).toBeNull()
-    expect(pinnedAskFocus('q2', () => true)(document.body)).toBe(screen.getByRole('button', { name: 'First' }))
+    expect(pinnedAskFocus('q2', () => true)(document.body)).toBe(screen.getByRole('listbox', { name: /Which/ }))
   })
 
   it('cancels once its ask is no longer pending', () => {

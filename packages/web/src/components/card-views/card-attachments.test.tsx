@@ -187,7 +187,7 @@ describe('card attachments', () => {
     artifactStatus = 404
     draw(question({ attachments: [image] }), questionUi, 'needs-you')
     await screen.findByText('Attachment no longer available')
-    fireEvent.click(screen.getByRole('button', { name: /Prod/ }))
+    fireEvent.click(screen.getByRole('option', { name: /Prod/ }))
     await waitFor(() => expect(submits()).toHaveLength(1))
   })
 
@@ -243,6 +243,10 @@ describe('card attachments', () => {
     artifactStatus = 503
     const { container } = draw(subject, ui, 'needs-you')
     await screen.findByRole('button', { name: 'Retry: Full report' })
-    expect(firstActionControl(container.querySelector('[data-slot="supervisor-card-stack"]')!)).toBe(screen.getByRole('button', { name: answer }))
+    expect(firstActionControl(container.querySelector('[data-slot="supervisor-card-stack"]')!)).toBe(
+      answer instanceof RegExp && answer.test('Staging')
+        ? screen.getByRole('listbox', { name: /Which/ })
+        : screen.getByRole('button', { name: answer }),
+    )
   })
 })

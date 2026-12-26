@@ -10,12 +10,19 @@ export const PENDING_ASK_SECTION_ID = 'pending-ask'
  * answerable card pinned after the newest entry, and the marker where the agent asked it.
  */
 
+function isUsableControl(element: HTMLElement): boolean {
+  return !element.matches(':disabled')
+    && element.tabIndex !== -1
+    && !element.closest('[hidden], [inert], [aria-hidden="true"]')
+}
+
 /** The first answer control of an ask card: a chip, Other, or an open question's textarea.
- *  A card with none (a question routed to the parent task) takes focus itself. */
+ * A card with none (a question routed to the parent task) takes focus itself. */
 export function firstAnswerControl(card: HTMLElement): HTMLElement {
-  const control = card.querySelector<HTMLElement>(
-    '[data-slot="ask-question"] :is(button, textarea):not(:disabled)',
+  const candidates = card.querySelectorAll<HTMLElement>(
+    '[data-slot="ask-options"], [data-slot="ask-question"] > button, [data-slot="ask-question"] textarea',
   )
+  const control = [...candidates].find(isUsableControl)
   if (control) return control
   card.tabIndex = -1
   return card
