@@ -1,10 +1,10 @@
-import { OptionSelect } from '@/components/option-select'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { FoldersIcon, PlusIcon, XIcon } from '@/components/design-icons'
 
 import { useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { AddProjectDialog } from '@/components/add-project-dialog'
+import { ParallelCountSelect } from './parallel-count-select'
 
 import { putWorkspaceConfig } from '@/api/client'
 import {
@@ -65,10 +65,6 @@ import { SETTINGS_LABEL_CLASS, SettingsField } from './settings-field'
 
 /** Which project the confirm dialog is about — `null` while it is closed. */
 type Confirming = ProjectListEntry | null
-
-/** Per-project concurrency bounds — mirror the workspace cap (resources-section.tsx). */
-const MAX_PARALLEL_MIN = 1
-const MAX_PARALLEL_MAX = 16
 
 /** Human wording for a registry status probe. `not-git` is fully usable (single-queue
  *  degraded mode), so it reads as a note rather than a fault; only `missing` is a problem.
@@ -664,7 +660,7 @@ export function ProjectTagsEditor({
 
 /**
  * Per-project "Max parallel tasks" selector (spec 2026-07-22). `Inherit
- * workspace (N)` is the unset default; `1..16` pins a per-project ceiling.
+ * workspace (N)` is the unset default; `1..1024` pins a per-project ceiling.
  * Bound directly to the server value (`project.maxParallel`) and saved on
  * change, mirroring the workspace `Max parallel` control (resources-section.tsx)
  * — a failed save reverts because the value never leaves the server's, and the
@@ -683,12 +679,12 @@ export function MaxParallelSelect({
 }) {
   const update = useUpdateProject()
   // `''` is the inherit sentinel; a number is an explicit per-project ceiling.
-  const value = project.maxParallel === undefined ? '' : String(project.maxParallel)
   return (
-    <OptionSelect
+    <ParallelCountSelect
       aria-label={`Max parallel tasks for ${project.name}`}
       data-slot="project-max-parallel"
-      value={value}
+      value={project.maxParallel ?? ''}
+      workspaceMax={workspaceMax}
       disabled={update.isPending}
       onValueChange={(raw) => {
         const next = raw === '' ? null : Number(raw)
@@ -701,13 +697,6 @@ export function MaxParallelSelect({
         )
       }}
       className="settings-select w-full max-w-full bg-card"
-      options={[
-        { value: '', label: `Inherit workspace (${workspaceMax})` },
-        ...Array.from(
-          { length: MAX_PARALLEL_MAX - MAX_PARALLEL_MIN + 1 },
-          (_, i) => i + MAX_PARALLEL_MIN,
-        ).map((n) => ({ value: String(n), label: String(n) })),
-      ]}
     />
   )
 }

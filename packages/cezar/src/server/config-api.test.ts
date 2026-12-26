@@ -17,6 +17,7 @@ import { apiRequest } from './loopback-request.testkit.ts';
 import { claudeRunner } from '../runners/claude/definition.ts';
 import { codexRunner } from '../runners/codex/definition.ts';
 import { opencodeRunner } from '../runners/opencode/definition.ts';
+import { MAX_PARALLEL_MAX } from '@open-mercato/cezar-contract/resource-limits';
 
 sealTestRunners(claudeRunner, codexRunner, opencodeRunner);
 
@@ -276,6 +277,15 @@ describe('the config API', () => {
     expect(rawFile().defaultModels).toBeUndefined();
   });
 
+  it('round-trips an intermediate maxParallel and preserves it on an unrelated PUT', async () => {
+    const res = await put({ maxParallel: 48 });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ maxParallel: 48 });
+    await put({ systemPrompt: 'Be brief.' });
+    expect(rawFile()).toMatchObject({ maxParallel: 48, systemPrompt: 'Be brief.' });
+    expect((await getBody()).maxParallel).toBe(48);
+  });
+
   it('PUT merges into the raw file — user keys survive, defaults never materialize', async () => {
     writeFileSync(
       configPath(),
@@ -415,9 +425,9 @@ describe('the config API', () => {
   });
 
   it('PUT still merges into a file only the schema refuses', async () => {
-    writeFileSync(configPath(), JSON.stringify({ maxParallel: 99, mine: 1 }));
+    writeFileSync(configPath(), JSON.stringify({ maxParallel: MAX_PARALLEL_MAX + 1, mine: 1 }));
     expect((await put({ reviewGate: true })).status).toBe(200);
-    expect(rawFile()).toEqual({ maxParallel: 99, mine: 1, reviewGate: true });
+    expect(rawFile()).toEqual({ maxParallel: MAX_PARALLEL_MAX + 1, mine: 1, reviewGate: true });
   });
 
   it('a hosted cockpit cannot write worktreeSetup or worktreeTeardown', async () => {
