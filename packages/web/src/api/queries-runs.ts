@@ -1,3 +1,5 @@
+import { pruneThreads } from '@/lib/last-thread'
+import { ARCHIVED_WINDOW } from '@/lib/task-groups'
 import { useCallback } from 'react'
 import {
   keepPreviousData,
@@ -77,7 +79,13 @@ export function useOpenTargets() {
 export function useRuns(enabled = true, projectId?: string) {
   return useQuery({
     queryKey: projectId ? queryKeys.runs.list(projectId) : queryKeys.runs.list(),
-    queryFn: ({ signal }) => getRuns(projectAddress(projectId ? { projectId } : undefined), { signal }),
+    queryFn: async ({ signal }) => {
+      const address = projectAddress(projectId ? { projectId } : undefined)
+      const readAt = Date.now()
+      const runs = await getRuns(address, { signal })
+      if (!signal.aborted) pruneThreads([{ id: address.projectId, runs, truncated: runs.filter(run => run.archived).length >= ARCHIVED_WINDOW }], readAt)
+      return runs
+    },
     enabled,
   })
 }
@@ -128,7 +136,11 @@ export function useRunsIndex<T = RunsIndexResponse>(enabled = true, refetchInter
   useLiveRead('/api/v1/workspace/runs-index', workspaceQueryKeys.runsIndex, liveRefetchInterval(enabled ? refetchIntervalMs : false), mergeRunsIndexRead)
   return useQuery<RunsIndexResponse, Error, T>({
     queryKey: workspaceQueryKeys.runsIndex,
-    queryFn: ({ signal }) => getRunsIndex({ signal }).then(sync.merge),
+    queryFn: async ({ signal }) => {
+      const readAt = Date.now()
+      const snapshot = await getRunsIndex({ signal })
+      return sync.merge(snapshot, readAt)
+    },
     enabled,
     ...(select ? { select } : {}),
     // `runs-index-cache` preserves unchanged row object identity and WeakMap tables keyed by `runs`;

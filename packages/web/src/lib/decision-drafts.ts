@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react'
 import type { ApiRun, RunSummary, RunsIndexResponse } from '@open-mercato/cezar-api-client'
 import { toRunSummary } from '@open-mercato/cezar-api-client/contract/runs'
+import { runsIndexSync } from '@/api/runs-index-sync'
 import { workspaceQueryKeys } from '@/api/query-keys'
 import type { EnginePick } from '@/components/engine-pills'
 import { needsYouGroups, type NeedsYouRow } from './needs-you-model'
@@ -25,7 +26,7 @@ export function stateVersion(run: RunSummary, kind: string) {
 /** Group time orders tasks. Only the row's own time can identify a wait beside another card. */
 export function decisionSince(run: RunSummary, row: NeedsYouRow) {
   const fallback = run.startedAt ?? run.createdAt
-  if (row.card) return row.card.createdAt ?? fallback
+  if (row.card) return row.card.createdAt
   if (row.kind === 'permission') return run.permissionSince ?? fallback
   if (row.kind === 'question') return run.humanWaitSince ?? fallback
   return stateVersion(run, row.kind)
@@ -47,6 +48,12 @@ const useStore = pageDraftStore(client => {
       if (run === null || (run && !stillOpen(run, decision, version))) store.drop('tower', key)
     }
   }
+  // TanStack may structurally share a manual write with cached data. A confirmed archive
+  // must be read before that write, from the accepted snapshot, not inferred from identity.
+  runsIndexSync(client).onSnapshot(index => prune((project, runId) => {
+    if (index.unread?.includes(project)) return undefined
+    return index.runs.find(run => run.projectId === project && run.id === runId && run.archived)
+  }))
   client.getQueryCache().subscribe(event => {
     if (event.type !== 'updated' || event.action.type !== 'success') return
     const { queryKey, state: { data } } = event.query
