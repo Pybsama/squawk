@@ -74,25 +74,25 @@ The sentence on Tower depends on what waits:
 
 - **Which decisions, and their order,** do not change: required tiers first, then oldest first. Decisions of one task stay together.
 - **The first decision is open** at 768 px and wider. On a phone it is open too (today none is).
-- **A closed row** has the diamond, the task title, a second line with the kind, the title of the card and the wait, and one button. The squawk code ends the second line. Two decisions of one task are two rows.
+- **A closed row** has the diamond, the task title, a second line with the kind, the title of the card and the wait, and one button. The squawk code ends the second line. If the card names a pull request, its number links to the pull request beside the button, or below the second line on a phone. Two decisions of one task are two rows.
 - **The button** does the work only when nothing is left to read: **Done** on a manual item with no required field, and **Merge** when the brief leaves nothing to decide, as today. Every other row has **Open** or **Review**, which opens it. A permission is never allowed from a closed row.
 - **After an answer** the next decision opens in place. The route and the scroll position do not change.
-- **Typed text stays** with its decision while the user moves to another row and back, until the page closes.
-- **All projects:** the same column; the second line starts with the project name.
+- **Typed text stays** with its decision while the user moves to another row and back, until the browser page closes or the decision ends. A new wait or failure on the same task starts empty. When a card changes, keep only the edits that still fit its fields. A failed send after a move names the decision without moving focus.
+- **All projects:** the same column; the second line starts with the project name. On a phone the name can take its own line. Keep the kind in full, shorten the wait to “5m” and cut only the card title.
 - On All projects the order stays as it is today: project by project.
 
 ### 3. The frame of the open decision
 
 One frame serves every kind, a permission, a review, a reply and a failure too: the diamond, the kind, the wait and "1 of 3"; the task title; the card title; the context; the body; a footer with **Peek at session** and **Open task**. An amber border marks a decision that blocks its task. A decision that does not block has a neutral border, the tag **Optional** and **Dismiss**. The tag **Required** goes.
 
-The Needs you tab of a thread uses the same frame. The card dock of a thread does not.
+Show the position only for two or more decisions. The Needs you tab of a thread uses the same frame, counts the items in its selector and keeps **Peek at session**. It omits **Open task** because the task is already open. The card dock of a thread keeps its own layout.
 
 ### 4. Answers as a list, and keys
 
 - The choices of a question are one list with one row each. The last row is "Write another answer…" when the question allows it. This holds wherever a question is drawn.
 - `↓` and `↑` enter the list and move in it. `Enter` sends the marked choice when the question has one part and takes one choice. In a question with several parts or several choices, `Enter` marks it and **Send** sends.
 - **Nothing is marked on arrival or after an answer.** Focus goes to the frame of the next decision. A second `Enter` therefore sends nothing.
-- `J` and `K` open the next and the previous decision. They answer nothing.
+- `J` and `K` open the next and the previous decision. They answer nothing. They stop at either end and do nothing while “This no longer needs you” is shown.
 - A click on a choice does what it does today.
 - One muted line under the column names the keys. It is not drawn on a phone.
 - Typed text is kept, so it does not stop `J` and `K` on Tower. In a text field these keys type letters.
@@ -121,11 +121,11 @@ When no decision waits and every project was read:
 
 ### 7. Failed tasks
 
-A failed task with no open card stays on Tower in a last section, **Failed**, until slice 3 gives Hangar the same actions. It is not a decision, so it does not count and does not stop the calm state.
+A failed task with no open card stays on Tower in a last section, **Failed**, until slice 3 gives Hangar the same actions. It is not a decision, so it does not count and does not stop the calm state. It never opens automatically. All projects has one Failed section after all decisions.
 
 ### 8. What goes
 
-The filter row and its `?kind=` parameter, the task heading over a group, the words "Clear skies", and the tag **Required**. An address with `?kind=` opens the page with every decision.
+The filter row and its `?kind=` parameter, the task heading over a group, the words "Clear skies", and the tag **Required**. The line “3 cards · 3 tasks” goes too because it repeats the heading. An address with `?kind=` opens the page with every decision.
 
 ## Differences from the drawing
 
@@ -179,6 +179,7 @@ Parts a and b run in parallel. `main` is usable after each part. Parts c and d c
 | --- | --- |
 | [Needs you spec](2026-12-15-needs-you-page.md) §4 "Rows": one group for each task with a header | Dropped because of §2. The title leads each row. |
 | Needs you spec §4 "One open row": none is open on a phone | Dropped because of §2. |
+| Summary line “3 cards · 3 tasks” | Dropped because it repeats the heading (§8). |
 | Needs you spec §4 "Filters" | Dropped because of §8. |
 | Needs you spec §4 "Empty state" and D9 "Clear skies" | Dropped because of §6 and the naming rule of the shell spec. |
 | Needs you spec D6: failed tasks on the page, not counted | Kept until slice 3 (§7). |

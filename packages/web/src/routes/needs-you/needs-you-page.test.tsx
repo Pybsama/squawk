@@ -6,6 +6,7 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cardOpenPhaseSchema } from '@open-mercato/cezar-api-client/contract/cards'
 import { RUN_STATUS } from '@open-mercato/cezar-api-client/contract/test-factories.testkit'
+import { WAIT_KIND } from '@open-mercato/cezar-api-client/contract/wait-factories.testkit'
 import { makeHostRunSummary } from '@/test/multi-host.testkit'
 import { stationData } from '@/lib/station-data'
 import { StationPageContext, type StationPageContextValue } from '@/components/shell-contexts'
@@ -13,7 +14,8 @@ import { HOLDING_SLOTS, RUNNING_SLOTS } from './clear-skies-radar'
 import { NeedsYouPage, ProjectNeedsYouRoute, WorkspaceNeedsYouRoute } from './page'
 
 const quickActionCalls = vi.hoisted(() => vi.fn())
-vi.mock('./session', () => ({ PeekSession: () => null, PermissionDecisionRow: () => null }))
+vi.mock('@/components/peek-session', () => ({ PeekSession: () => null }))
+vi.mock('./session', () => ({ PermissionDecisionRow: () => null }))
 vi.mock('./state-decision', () => ({ StateDecision: ({ projectId, onResolved }: { projectId: string; onResolved: () => void }) => (
   <button onClick={onResolved}>Resolve {projectId}</button>
 ) }))
@@ -43,29 +45,30 @@ function Search() {
   return <output>{useLocation().search}</output>
 }
 
-it('separates matching IDs by project and advances within the URL filter', () => {
+it('ignores a saved kind filter, separates matching IDs by project and advances across projects', () => {
   render(<MemoryRouter initialEntries={['/needs-you?kind=review']}>
     <NeedsYouPage projects={projects} workspace refresh={() => undefined} />
   </MemoryRouter>)
-  expect(screen.queryByText('broken')).toBeNull()
+  expect(screen.getByText('broken')).toBeTruthy()
+  expect(screen.queryByRole('group', { name: 'Filter decisions' })).toBeNull()
   fireEvent.click(screen.getByText('Resolve one'))
   expect(screen.getByText('Resolve two')).toBeTruthy()
 })
 
-it('removes an unknown filter without discarding other parameters', async () => {
+it('leaves an unknown filter and other parameters alone', async () => {
   render(<MemoryRouter initialEntries={['/needs-you?kind=bogus&keep=1']}>
     <Search />
     <NeedsYouPage projects={projects} workspace refresh={() => undefined} />
   </MemoryRouter>)
-  expect(await screen.findByText('?keep=1')).toBeTruthy()
+  expect(await screen.findByText('?kind=bogus&keep=1')).toBeTruthy()
   expect(screen.getByText('broken')).toBeTruthy()
 })
 
 it('shows missing project names instead of a false empty state', () => {
   render(<MemoryRouter><NeedsYouPage projects={[]} workspace unread={['Alpha']} refresh={() => undefined} /></MemoryRouter>)
-  expect(screen.getByRole('alert').textContent).toContain('Could not read 1 projects')
+  expect(screen.getByRole('alert').textContent).toContain('Could not read 1 project')
   expect(screen.getByRole('alert').textContent).toContain('Alpha')
-  expect(screen.queryByText('Clear skies')).toBeNull()
+  expect(screen.queryByRole('heading', { name: 'Tasks in flight' })).toBeNull()
 })
 
 it.each([
@@ -83,7 +86,7 @@ it.each([
   expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(heading)
   expect(document.querySelector('[data-slot="page-header-subtitle"]')).toBeNull()
   const notice = screen.getByRole('alert')
-  expect(notice.textContent).toContain('Could not read 1 projects: Missing')
+  expect(notice.textContent).toContain('Could not read 1 project: Missing')
   expect(within(notice).getByRole('button', { name: 'Retry' })).toBeTruthy()
   expect(document.querySelector('[data-slot="needs-you-page"]')?.firstElementChild).toBe(notice)
   if (count) expect(screen.getByText('Resolve one')).toBeTruthy()
@@ -93,7 +96,7 @@ it('links the complete empty workspace and project Needs you pages to Working in
   render(<MemoryRouter initialEntries={['/needs-you']}>
     <NeedsYouPage projects={[]} workspace refresh={() => undefined} />
   </MemoryRouter>)
-  expect(screen.getByText('Clear skies')).toBeTruthy()
+  expect(screen.getByRole('heading', { name: 'Tasks in flight' })).toBeTruthy()
   expect(screen.getByRole('link', { name: "See what's in flight" }).getAttribute('href')).toBe('/working')
   cleanup()
   render(
@@ -154,7 +157,7 @@ it('moves from a failed workspace read to partial decisions and retries all sour
   expect(screen.getByText('new')).toBeTruthy()
 })
 
-it('renders summary counts, multi-card task pill, question preview headline, non-question preview, and mounts quick actions only for manual/merge_pr', () => {
+it('keeps task decisions together, names each card, and mounts quick actions only for manual/merge_pr', () => {
   const open = cardOpenPhaseSchema.enum.open
   const qCard = {
     id: '00000000-0000-4000-8000-000000000011',
@@ -199,58 +202,52 @@ it('renders summary counts, multi-card task pill, question preview headline, non
     </MemoryRouter>,
   )
 
-  // Summary beside heading
-  expect(document.querySelector('[data-slot="needs-you-summary"]')?.textContent).toBe('3 cards · 2 tasks')
+  // The frame carries the position instead of the old summary.
+  expect(document.querySelector('[data-slot="needs-you-summary"]')).toBeNull()
 
-  // Task headers: 1-card task has no count pill; 2-card task has count pill "2"
   const groups = document.querySelectorAll('[data-slot="needs-you-group"]')
   expect(groups).toHaveLength(2)
-  expect(groups[0]!.querySelector('[data-group-count]')).toBeNull()
-  expect(groups[1]!.querySelector('[data-group-count]')?.textContent).toBe('2')
+  expect(groups[0]!.querySelectorAll('[data-slot="needs-you-row"]')).toHaveLength(1)
+  expect(groups[1]!.querySelectorAll('[data-slot="needs-you-row"]')).toHaveLength(2)
   expect(within(groups[0] as HTMLElement).getByRole('link', { name: 'Open task' })).toBeTruthy()
-
-  // Question card shows preview as headline first, quiet metadata below (no stacked pills above title)
   const questionRow = document.querySelector('[data-slot="needs-you-row"][data-kind="question"]') as HTMLElement
   expect(questionRow.getAttribute('data-required')).toBe('true')
   expect(questionRow.querySelector('[data-slot="pill"]')).toBeNull()
-  expect(questionRow.querySelector('[data-slot="needs-you-required"]')?.textContent).toContain('Required')
-  expect(questionRow.querySelector('[data-slot="needs-you-question-tag"]')?.textContent).toBe('Approval')
-  const headline = questionRow.querySelector('[data-slot="needs-you-headline"]')!
-  const required = questionRow.querySelector('[data-slot="needs-you-required"]')!
-  expect(headline.textContent).toBe('Deploy the mobile redesign to staging? (+1 more)')
-  expect(headline.compareDocumentPosition(required) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-  expect(questionRow.querySelector('[data-slot="needs-you-preview"]')).toBeNull()
-
-  // The first row opens on desktop with the teal active frame
+  expect(questionRow.textContent).not.toContain('Required')
+  expect(questionRow.textContent).toContain('1 of 3')
+  expect(questionRow.querySelector('h2')?.textContent).toBe('Roll out mobile UI')
+  expect(questionRow.querySelector('h3')?.textContent).toBe('Approval')
   expect(questionRow.getAttribute('data-active')).toBe('true')
-  expect(questionRow.firstElementChild?.className).toContain('border-accent-strong')
+  expect(questionRow.firstElementChild?.className).toContain('border-pending')
 
-  // Non-question card shows title as headline and 1-line preview below when collapsed
+  // The task leads and the second line names the card
   const startRow = document.querySelector('[data-slot="needs-you-row"][data-kind="start_task"]') as HTMLElement
   expect(startRow.getAttribute('data-required')).toBeNull()
   expect(startRow.querySelector('[data-slot="needs-you-required"]')).toBeNull()
-  expect(startRow.querySelector('[data-slot="needs-you-headline"]')?.textContent).toBe('Follow-up docs')
-  expect(startRow.querySelector('[data-slot="needs-you-preview"]')?.textContent).toBe('Update the mobile cockpit guide with screenshots.')
+  expect(startRow.querySelector('[data-slot="needs-you-headline"]')?.textContent).toBe('Post-release checklist')
+  expect(startRow.textContent).toContain('Follow-up docs')
 
   // No redundant Open button; CardQuickAction only mounts for manual/merge_pr (not question or start_task)
   expect(screen.queryByRole('button', { name: 'Open' })).toBeNull()
   expect(quickActionCalls).toHaveBeenCalledTimes(1)
   expect(quickActionCalls).toHaveBeenCalledWith(manualCard.id)
 
-  // Clicking a collapsed row switches the teal active highlight to it
+  // Clicking a collapsed row opens a neutral frame for an optional decision
   fireEvent.click(within(startRow).getByRole('button', { expanded: false }))
   expect(startRow.getAttribute('data-active')).toBe('true')
-  expect(startRow.firstElementChild?.className).toContain('border-accent-strong')
+  expect(startRow.firstElementChild?.className).toContain('border-border')
+  expect(startRow.textContent).toContain('Optional')
   expect(startRow.querySelector('[data-slot="needs-you-preview"]')).toBeNull()
 })
 
-it('uses singular summary wording for 1 card and 1 task', () => {
+it('omits a redundant position and summary for one decision', () => {
   render(
     <MemoryRouter initialEntries={['/p/one/needs-you']}>
       <NeedsYouPage projects={[{ id: 'one', name: 'First', runs: [review] }]} refresh={() => undefined} />
     </MemoryRouter>,
   )
-  expect(document.querySelector('[data-slot="needs-you-summary"]')?.textContent).toBe('1 card · 1 task')
+  expect(document.querySelector('[data-slot="needs-you-summary"]')).toBeNull()
+  expect(screen.queryByText('1 of 1')).toBeNull()
   expect(document.querySelector('[data-slot="clear-skies-radar"]')).toBeNull()
 })
 
@@ -311,7 +308,7 @@ describe('Clear skies radar', () => {
       </MemoryRouter>,
     )
 
-    expect(screen.getByText('Clear skies')).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Tasks in flight' })).toBeTruthy()
     expect(screen.getByText(inFlight('4 tasks in flight: 2 running, 2 holding.'))).toBeTruthy()
     expect(screen.getByRole('link', { name: "See what's in flight" }).getAttribute('href')).toBe('/p/one/working')
 
@@ -420,7 +417,7 @@ describe('Clear skies radar', () => {
     const view = renderProjectRoute('one')
     expect(screen.getByText('Loading decisions…')).toBeTruthy()
     expect(document.querySelector('[data-slot="clear-skies-radar"]')).toBeNull()
-    expect(screen.queryByText('Clear skies')).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Tasks in flight' })).toBeNull()
 
     // Workspace config errored on project page
     queries.useWorkspaceConfig.mockReturnValue({ data: undefined, isError: true, refetch: refetchConfig })
@@ -459,7 +456,7 @@ describe('Clear skies radar', () => {
     render(<MemoryRouter initialEntries={['/needs-you']}><WorkspaceNeedsYouRoute /></MemoryRouter>)
     expect(screen.getByRole('alert')).toBeTruthy()
     expect(document.querySelector('[data-slot="clear-skies-radar"]')).toBeNull()
-    expect(screen.queryByText('Clear skies')).toBeNull()
+    expect(screen.queryByRole('heading', { name: 'Tasks in flight' })).toBeNull()
   })
 
   it('adds and removes dots live as tasks start and finish while keeping existing dot slots stable', () => {
@@ -568,4 +565,118 @@ describe('Clear skies radar', () => {
       }
     }
   })
+})
+
+it.each([false, true])('keeps failure time and tone separate from an open card in both row states (workspace: %s)', workspace => {
+  const finishedAt = '2026-12-10T11:00:00.000Z'
+  const createdAt = '2026-12-10T10:00:00.000Z'
+  const run = { ...failure, finishedAt, openCards: [{
+    id: '00000000-0000-4000-8000-000000000014', kind: 'manual', title: 'Verify release', preview: 'Check the logs',
+    authority: 'supervisor' as const, blocking: false, notify: 'while-open' as const, phase: cardOpenPhaseSchema.enum.open, createdAt,
+  }] }
+  render(<MemoryRouter><NeedsYouPage projects={[{ id: 'one', name: 'First', runs: [run] }]} workspace={workspace} refresh={vi.fn()} /></MemoryRouter>)
+  const rows = [...document.querySelectorAll('[data-slot="needs-you-row"]')]
+  expect(rows.map(row => row.getAttribute('data-kind'))).toEqual(['failed', 'manual'])
+  expect(screen.queryByRole('heading', { name: 'Failed' })).toBeNull()
+  const checkRows = (active: number) => {
+    expect(rows[active]?.hasAttribute('data-active')).toBe(true)
+    expect(rows.map(row => row.querySelector('[data-slot="decision-diamond"]')?.getAttribute('data-tone'))).toEqual(['danger', 'pending'])
+    expect(rows.map(row => row.querySelector('time')?.dateTime)).toEqual([finishedAt, createdAt])
+    expect(rows[0]?.querySelector('time')?.textContent).toMatch(/ ago$/)
+    expect(rows[0]?.textContent).not.toContain('waiting')
+    expect(rows[1]?.textContent).toContain('waiting')
+  }
+  checkRows(0)
+  expect(screen.getByText('1 of 2')).toBeTruthy()
+  fireEvent.click(rows[1]!.querySelector('[data-action="open-decision"]')!)
+  checkRows(1)
+  expect(screen.getByText('2 of 2')).toBeTruthy()
+})
+
+const humanWait = { status: RUN_STATUS.waiting, waitingOn: { kind: WAIT_KIND.human, shown: true } } as const
+const states = [
+  ['failed', { status: RUN_STATUS.failed }, 'finishedAt'],
+  ['review', { status: RUN_STATUS.review }, 'finishedAt'],
+  ['reply', humanWait, 'replySince'],
+  ['question', { ...humanWait, hasHumanQuestion: true }, 'humanWaitSince'],
+  ['permission', { status: RUN_STATUS.running, hasPendingPermission: true }, 'permissionSince'],
+] as const
+
+describe.each([false, true])('state times in Tower (workspace: %s)', workspace => {
+  it.each(states)('keys and dates the %s row independently of the adjacent card', (kind, state, field) => {
+    const startedAt = '2026-12-10T09:00:00.000Z'
+    const cardTime = '2026-12-10T10:00:00.000Z'
+    const next = '2026-12-10T11:00:00.000Z'
+    const page = (createdAt: string, time?: string) => {
+      const run = makeHostRunSummary('mixed', {
+        ...state, startedAt, ...(time ? { [field]: time } : {}), squawkCode: '1234',
+        openCards: [{ id: 'check', kind: 'manual', title: 'Check', authority: 'supervisor', blocking: true,
+          notify: 'while-open', phase: cardOpenPhaseSchema.enum.open, createdAt }],
+      })
+      return <MemoryRouter><NeedsYouPage projects={[{ id: 'one', name: 'First', runs: [run] }]} workspace={workspace} refresh={vi.fn()} /></MemoryRouter>
+    }
+    const activeTime = () => document.querySelector(`[data-kind="${kind}"][data-active] time`)?.getAttribute('datetime')
+    const view = render(page(cardTime))
+    expect(activeTime()).toBe(startedAt)
+    expect(activeTime()).not.toBe(cardTime)
+    view.rerender(page(next))
+    expect(activeTime()).toBe(startedAt)
+    expect(document.querySelector('[data-kind="manual"] time')?.getAttribute('datetime')).toBe(next)
+    view.rerender(page(next, next))
+    expect(screen.getByText(/This no longer needs you/)).toBeTruthy()
+    fireEvent.click(document.querySelector(`[data-kind="${kind}"] [data-action="open-decision"]`)!)
+    expect(activeTime()).toBe(next)
+    view.rerender(page(cardTime, next))
+    expect(activeTime()).toBe(next)
+    view.rerender(page(cardTime, cardTime))
+    expect(screen.getByText(/This no longer needs you/)).toBeTruthy()
+  })
+
+  it('uses the creation time in the Failed section without finish or start times', () => {
+    render(<MemoryRouter><NeedsYouPage projects={[{ id: 'one', name: 'First', runs: [failure] }]} workspace={workspace} refresh={vi.fn()} /></MemoryRouter>)
+    const age = () => document.querySelector('[data-kind="failed"] time')?.getAttribute('datetime')
+    expect(age()).toBe(failure.createdAt)
+    fireEvent.click(screen.getByText('broken'))
+    expect(age()).toBe(failure.createdAt)
+  })
+})
+
+it('omits the position for a failure outside the two counted decisions', () => {
+  render(<MemoryRouter><NeedsYouPage projects={projects} workspace refresh={vi.fn()} /></MemoryRouter>)
+  expect(screen.getByText('1 of 2')).toBeTruthy()
+  fireEvent.click(screen.getByText('broken'))
+  expect(document.querySelector('[data-kind="failed"][data-active]')).toBeTruthy()
+  expect(screen.queryByText(/\d+ of \d+/)).toBeNull()
+})
+
+it('opens and focuses only decisions, then shows the radar and one Failed section across projects', () => {
+  const both = projects.map(project => ({ ...project, runs: [failure, review] }))
+  render(<MemoryRouter><NeedsYouPage projects={both} workspace refresh={vi.fn()} /></MemoryRouter>)
+  const rows = () => [...document.querySelectorAll('[data-slot="needs-you-row"]')]
+  expect(rows().map(row => row.getAttribute('data-kind'))).toEqual(['review', 'review', 'failed', 'failed'])
+  expect(screen.getAllByRole('heading', { name: 'Failed' })).toHaveLength(1)
+  expect(document.activeElement).not.toBe(rows()[0])
+  fireEvent.keyDown(document.body, { key: 'j' })
+  expect(document.activeElement).toBe(rows()[1]?.querySelector('[data-slot="decision-frame"]'))
+  fireEvent.keyDown(document.body, { key: 'k' })
+  expect(document.activeElement).toBe(rows()[0]?.querySelector('[data-slot="decision-frame"]'))
+  fireEvent.click(screen.getByText('Resolve one'))
+  expect(document.activeElement).toBe(rows()[0]?.querySelector('[data-slot="decision-frame"]'))
+  fireEvent.click(screen.getByText('Resolve two'))
+  expect(screen.getByRole('link', { name: "See what's in flight" })).toBeTruthy()
+  expect(document.activeElement).toBe(screen.getByRole('region', { name: 'No remaining decisions' }))
+  expect(rows()).toHaveLength(2)
+  expect(document.querySelector('[data-slot="needs-you-row"][data-active]')).toBeNull()
+})
+
+
+it('moves focus into a fresh frame on each of two J presses', () => {
+  const runs = ['one', 'two', 'three'].map(id => makeHostRunSummary(id, { status: RUN_STATUS.review }))
+  render(<MemoryRouter><NeedsYouPage projects={[{ id: 'a', name: 'A', runs }]} refresh={vi.fn()} /></MemoryRouter>)
+  for (const name of ['two', 'three']) {
+    fireEvent.keyDown(document.body, { key: 'j' })
+    const frame = document.querySelector('[data-slot="decision-frame"]')
+    expect(document.activeElement).toBe(frame)
+    expect(frame?.querySelector('h2')?.textContent).toBe(name)
+  }
 })
