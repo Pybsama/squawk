@@ -56,6 +56,7 @@ import {
   runHistoryContextSchema,
   runHistoryPageSchema,
 } from '@open-mercato/cezar-api-client/contract/events'
+import { queueStatusSchema } from '@open-mercato/cezar-api-client/contract/workspace'
 import { reportChangesSchema, type ReportChanges } from '@open-mercato/cezar-api-client/contract/task-report'
 import { cockpitTaskItemsSchema, type CockpitTaskItems } from '@open-mercato/cezar-api-client/contract/cockpit-items'
 import { runRelationshipsSchema } from '@open-mercato/cezar-api-client/contract/delegation'
@@ -144,6 +145,15 @@ export async function getFinishedSince(since: string, projectId: string | undefi
 export async function searchRuns(q: string, opts?: ReadOptions): Promise<RunsSearchResponse> {
   // Validated: the palette spreads these rows into its list, so a malformed body must be an error.
   return unwrapValidated(await cez.api.v1.workspace['runs-search'].$get({ query: { q } }, init(opts)), '/workspace/runs-search', runsSearchResponseSchema)
+}
+
+export async function getQueueStatus({ projectId, runId: id, hostId }: RunAddress, opts?: ReadOptions) {
+  return unwrapValidated(
+    await clientForHost(hostId).api.v1.p[':projectId'].runs[':id']['queue-reason'].$get(
+      { param: { projectId, id: encodeURIComponent(id) }, query: {} }, init(opts),
+    ),
+    `${runPath(id)}/queue-reason`, queueStatusSchema,
+  )
 }
 
 export async function getRunRelationships(id: string, opts?: ReadOptions): Promise<RunRelationships> {
