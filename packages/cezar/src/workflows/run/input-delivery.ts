@@ -55,6 +55,9 @@ import type { TurnSettler } from './turn-settler.ts';
 import type { WakeAdmission } from './wake-admission.ts';
 import type { QueuedInput } from './queued-input.ts';
 import {
+  canHandOffMessage,
+  messageReceiptPatch,
+  type CardMessageAttempt,
   bindAnswerInputId,
   boundAskSeqForAnswerInput,
   isOpenQuestionAnswer,
@@ -368,7 +371,7 @@ export interface InputDeliveryPeers {
   readonly workerQuestions: WorkerQuestions;
   readonly questionSettlement: Pick<QuestionSettlement, 'answered' | 'accepted'>;
   readonly waitEngine: WaitEngine;
-  readonly questionCards: Pick<QuestionCards, 'answerQuestionCard'>;
+  readonly questionCards: Pick<QuestionCards, 'answerQuestionCard' | 'reconcileAnswerTarget'>;
   readonly recoveryGate: RecoveryGate;
   readonly subagentWaits: Pick<SubagentWaits, 'endParkHold'>;
   readonly turnSettler: Pick<TurnSettler, 'parkForUser' | 'settleTurn' | 'boundaryTurn'>;
@@ -842,6 +845,7 @@ export class InputDelivery {
    *  checked when given), delivers via live wire or scheduler continuation, records
    *  `human-input-delivered`, resolves `HumanWaitEntry`, and retires any unread supervisor notice. */
   answerPendingQuestion(taskId: string, opts: AnswerPendingQuestionOptions): AnswerPendingQuestionResult {
+    if (opts.source === 'user' && opts.askSeq !== undefined) this.peers.questionCards.reconcileAnswerTarget(taskId, opts.askSeq);
     const target = questionCardTarget(this.context.store.getRun(taskId), opts.askSeq);
     if (target) return this.answerQuestionCardTarget(taskId, target, opts);
     return this.executeAnswerPendingQuestion(taskId, opts);
@@ -908,8 +912,9 @@ export class InputDelivery {
       target.card.id,
       nativeAttachments?.text ?? opts.text,
       opts.source,
-      asMessage ? () => this.deliverCardAnswerMessage(taskId, opts) : undefined,
+      asMessage ? attempt => this.deliverCardAnswerMessage(taskId, opts, attempt) : undefined,
       nativeAttachments?.images,
+      opts.answerInputId,
     );
     if (!answered.ok) return answered;
     if (opts.answerInputId !== undefined && answered.askSeq !== undefined) bindAnswerInputId(this.context.store, taskId, opts.answerInputId, answered.askSeq);
@@ -941,10 +946,12 @@ export class InputDelivery {
 
   /** The message that answers a question card, delivered as itself: live, or by a Continue. A
    *  Continue's pick goes only by that Continue, so the pick is never dropped. */
-  private deliverCardAnswerMessage(taskId: string, opts: AnswerPendingQuestionOptions): ReturnType<QuestionCardMessageDelivery> {
+  private deliverCardAnswerMessage(taskId: string, opts: AnswerPendingQuestionOptions, attempt: CardMessageAttempt): ReturnType<QuestionCardMessageDelivery> {
+    if (!canHandOffMessage(this.context.store, attempt)) return { ok: false, error: 'Question is no longer open' };
     const content: PastedContent[] = [...(opts.images ?? []), ...(opts.text.trim() ? [{ type: 'text' as const, text: opts.text }] : [])];
-    if (!opts.continueWith && this.sendMessage(taskId, content)) return { ok: true, state: 'delivered' };
-    const resumed = this.facade.continueRun(taskId, { text: opts.text, ...(opts.images?.length ? { images: opts.images } : {}), ...opts.continueWith }, false);
+    if (!opts.continueWith && this.deliverMessage(taskId, content, undefined, undefined, undefined, attempt)) return { ok: true, state: 'delivered' };
+    if (!canHandOffMessage(this.context.store, attempt)) return { ok: false, error: 'Question is no longer open' };
+    const resumed = this.facade.continueRun(taskId, { text: opts.text, ...(opts.images?.length ? { images: opts.images } : {}), ...opts.continueWith, cardMessage: attempt }, false);
     if (!resumed.ok) return { ok: false, error: resumed.error ?? 'Answer could not be delivered' };
     return { ok: true, state: 'queued' };
   }
@@ -1047,9 +1054,17 @@ export class InputDelivery {
   }
 
   /** A send that the transport takes is accepted: `sendMessage` has no acknowledgement. */
-  private sendMessageWithNotices(runId: string, state: ActiveRun, session: AgentSession, inputIds: readonly string[], content: ContentBlock[]): boolean {
+  private sendMessageWithNotices(runId: string, state: ActiveRun, session: AgentSession, inputIds: readonly string[], content: ContentBlock[], attempt?: CardMessageAttempt): boolean {
     const added = liveNotices(this.context, runId, session);
-    if (!handToTransport(state, session, inputIds, wire => wire.sendMessage(withNotices(content, added)))) return false;
+    if (!handToTransport(state, session, inputIds, wire => {
+      if (attempt && !canHandOffMessage(this.context.store, attempt)) return false;
+      const accepted = wire.sendMessage(withNotices(content, added));
+      if (accepted && attempt) {
+        const store = this.context.store;
+        store.updateRun(runId, messageReceiptPatch(store.getRun(runId), attempt, 'live'));
+      }
+      return accepted;
+    })) return false;
     added?.sent(session);
     added?.accepted();
     return true;
@@ -1627,7 +1642,7 @@ export class InputDelivery {
   }
 
   /** A human message into the live session. */
-  private deliverMessage(runId: string, content: PastedContent[], messageId?: string, nativeBlocks?: ContentBlock[], saved?: PersistedAttachment[]): boolean {
+  private deliverMessage(runId: string, content: PastedContent[], messageId?: string, nativeBlocks?: ContentBlock[], saved?: PersistedAttachment[], attempt?: CardMessageAttempt): boolean {
     const state = this.facade.active.get(runId);
     if (!state?.liveSession.session?.open || state.liveSession.cancelled || state.liveSession.pendingPermissions?.size) return false;
     const run = this.context.store.getRun(runId);
@@ -1642,7 +1657,7 @@ export class InputDelivery {
     // A human message withdraws an accepted done: its turn end reads the message (hearsay-tools/squawk#2587).
     const sent = this.context.store.getRun(runId)?.doneAccepted ? [...deliverable, { type: 'text' as const, text: `\n\n${DONE_RECONSIDERED_NOTE}` }] : deliverable;
     const bundled = prepared.bundle?.inputs.map(input => input.id) ?? [];
-    const delivered = this.sendMessageWithNotices(runId, state, session, bundled, sent);
+    const delivered = this.sendMessageWithNotices(runId, state, session, bundled, sent, attempt);
     if (delivered) {
       state.inputState.markTurnOpeners(bundled, atTurnBoundary);
       this.applyHumanMessageDelivery(runId, state, prepared, messageId, atTurnBoundary);

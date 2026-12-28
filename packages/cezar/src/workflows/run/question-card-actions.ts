@@ -24,6 +24,8 @@ import {
   openCardBarrierWait,
 } from './card-barrier.ts';
 import { applyCardExit } from './card-exit-apply.ts';
+import { messageBinding, sendingMessage, whileSendingMessage, type CardMessageAttempt } from './pending-question-answer.ts';
+import { canReconcileMessage, recoverMessage, repairMessageAnswer } from './question-card-bridge.ts';
 import { reopenedCard } from './card-helpers.ts';
 import {
   askCardKey,
@@ -31,6 +33,7 @@ import {
   closeQuestionCard,
   isAgentQuestionCard,
   openQuestionCards,
+  questionCardOfAsk,
   type QuestionCardClose,
 } from './question-cards.ts';
 import type { QuestionSettlement } from './question-settlement.ts';
@@ -81,7 +84,7 @@ export type QuestionCardAnswer =
 
 /** Delivers the person's message that answers a question card as itself (it carries images, or a
  *  Continue's runner, model or effort pick). */
-export type QuestionCardMessageDelivery = () => { ok: true; state: 'delivered' | 'queued' } | { ok: false; error: string };
+export type QuestionCardMessageDelivery = (attempt: CardMessageAttempt) => { ok: true; state: 'delivered' | 'queued' } | { ok: false; error: string };
 
 export type QuestionWithdrawal = { cleared: true } | { cleared: false; code: 'blocking_card' } | undefined;
 
@@ -257,6 +260,26 @@ export class QuestionCards {
     return card;
   }
 
+  /** Archive does not cancel a blocking question, but archived rows skip startup recovery.
+   * Reconcile just the explicitly addressed attempt, even if the user has since restored it. */
+  reconcileAnswerTarget(runId: string, askSeq: number): void {
+    const store = this.context.store;
+    if (this.context.disposed() || store.unavailable) return;
+    const run = store.getRun(runId);
+    const card = questionCardOfAsk(run, askSeq);
+    if (!run || !card || !canReconcileMessage(run) || sendingMessage(card.submitToken)) return;
+    if (card.phase === 'submitted') {
+      if (card.outcomeData?.messageBinding && this.claimFamily(run)) repairMessageAnswer(store, runId, card, this.host.waitEngine);
+      return;
+    }
+    if (card.phase !== 'submitting' || !card.submittedValues?.messageBinding || !card.submitToken || !this.claimFamily(run)) return;
+    if (card.submittedValues.acceptedMessage === undefined) {
+      this.reopenUnproven({ runId, cardId: card.id, token: card.submitToken, askSeq });
+    } else {
+      recoverMessage(store, this.host.waitEngine, runId, card);
+    }
+  }
+
   /**
    * Answer one open question card with text (spec R3, R4): `task_send {askSeq}`, `worker answer
    * --ask N`, an operator message bound to its `askSeq`, or the plain message that answers the one
@@ -271,6 +294,7 @@ export class QuestionCards {
     actor: QuestionAnswerActor,
     message?: QuestionCardMessageDelivery,
     images?: readonly string[],
+    retryId?: string,
   ): QuestionCardAnswer {
     const run = this.context.store.getRun(runId);
     if (!run || !this.claimFamily(run)) return { ok: false, code: 'incompatible_state', error: RUN_IN_USE_ELSEWHERE };
@@ -278,7 +302,7 @@ export class QuestionCards {
     if (card?.phase !== 'open') return { ok: false, code: 'stale_question', error: 'Question is no longer open' };
     const nativeAnswer = this.tryAnswerLiveNativeCard(run, card, text, actor, images);
     if (nativeAnswer) return nativeAnswer;
-    const delivered = message ? this.deliverAnswerMessage(runId, cardId, message) : undefined;
+    const delivered = message ? this.deliverAnswerMessage(runId, card, message, text, retryId) : undefined;
     if (delivered && !delivered.ok) return { ok: false, code: 'incompatible_state', error: delivered.error };
     const barrierRefusal = !delivered ? this.ensureAnswerBarrier(runId, card) : undefined;
     if (barrierRefusal) return barrierRefusal;
@@ -333,23 +357,37 @@ export class QuestionCards {
   /** The message that answers a card goes while that card is `submitting`, so the open-waits
    *  footer the message or a launch carries leaves the card out. A refused or failed delivery
    *  leaves the card open. */
-  private deliverAnswerMessage(runId: string, cardId: string, message: QuestionCardMessageDelivery): ReturnType<QuestionCardMessageDelivery> {
-    this.moveCardPhase(runId, cardId, 'open', 'submitting');
-    let delivered: ReturnType<QuestionCardMessageDelivery> | undefined;
-    try {
-      delivered = message();
-      return delivered;
-    } finally {
-      if (!delivered?.ok) this.moveCardPhase(runId, cardId, 'submitting', 'open');
-    }
+  private deliverAnswerMessage(runId: string, card: SupervisorCard, message: QuestionCardMessageDelivery, text: string, retryId?: string): ReturnType<QuestionCardMessageDelivery> {
+    const store = this.context.store;
+    const cards = store.getRun(runId)?.cards;
+    const askSeq = questionCardAskSeq(card);
+    if (!cards || askSeq === undefined) return { ok: false, error: 'Question is no longer open' };
+    const attempt = { runId, cardId: card.id, askSeq, token: randomUUID(), text };
+    const submittedValues = { messageBinding: messageBinding(attempt), ...(retryId ? { retryId } : {}) };
+    return whileSendingMessage(attempt.token, () => {
+      let accepted = false;
+      try {
+        store.updateRun(runId, { cards: cards.map(entry => entry.id === card.id
+          ? supervisorCardSchema.parse({ ...entry, phase: 'submitting', submitToken: attempt.token, submittedValues }) : entry) });
+        const result = message(attempt);
+        accepted = result.ok;
+        return result;
+      } finally {
+        if (!accepted) this.reopenUnproven(attempt);
+      }
+    });
   }
 
-  private moveCardPhase(runId: string, cardId: string, from: 'open' | 'submitting', to: 'open' | 'submitting'): void {
-    const cards = this.context.store.getRun(runId)?.cards;
-    if (!cards?.some((card) => card.id === cardId && card.phase === from)) return;
-    this.context.store.updateRun(runId, {
-      cards: cards.map((card) => (card.id === cardId ? supervisorCardSchema.parse(to === 'open' ? reopenedCard(card) : { ...card, phase: to }) : card)),
-    });
+  /** A throw can follow a committed receipt. Re-read under the claim before allowing manual retry. */
+  private reopenUnproven(attempt: Omit<CardMessageAttempt, 'text'>): void {
+    const store = this.context.store;
+    if (store.unavailable || store.claims.writeRefusal(attempt.runId)) return;
+    const run = store.getRun(attempt.runId);
+    if (!run?.cards || !canReconcileMessage(run)) return;
+    const card = run.cards.find(entry => entry.id === attempt.cardId);
+    if (card?.phase !== 'submitting' || card.submitToken !== attempt.token || card.submittedValues?.acceptedMessage !== undefined
+      || card.submittedValues?.messageBinding !== messageBinding(attempt)) return;
+    store.updateRun(run.id, { cards: run.cards.map(entry => entry === card ? reopenedCard(entry) : entry) });
   }
 
   /** `squawk_cancel_wait` on a question (spec R2): its card id, or the barrier wait while that

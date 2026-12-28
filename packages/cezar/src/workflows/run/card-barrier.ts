@@ -208,6 +208,7 @@ function collectBarrierOutcomes(
   for (const card of cards) {
     const belongs = card.waitId === barrier.id || barrier.cardIds.includes(card.id);
     if (!card.blocking || card.phase !== 'submitted' || !belongs) continue;
+    if (card.kind === 'question' && card.outcomeData?.deliveredAsMessage === true) continue;
     if (outcomes.some((entry) => entry.cardId === card.id)) continue;
     outcomes = appendBarrierOutcome(outcomes, card);
     changed = true;
@@ -249,7 +250,10 @@ export function reconcileCardBarrier(store: RunStore, waitEngine: WaitEngine, ru
 
   if (remaining.length === 0) {
     if (outcomes.length > 0) {
-      waitEngine.resolveWait(runId, barrier.id, { cardIds: [], outcomes } satisfies CardBarrierResolvePayload);
+      const pending = run.continuationMessage?.origin === 'human' && cards.some(card => barrier.cardIds.includes(card.id)
+        && card.phase === 'submitted' && card.outcomeData?.acceptedMessage === 'continue');
+      waitEngine.resolveWait(runId, barrier.id, { cardIds: [], outcomes } satisfies CardBarrierResolvePayload,
+        undefined, undefined, pending ? { queueWake: false } : undefined);
     } else {
       waitEngine.cancel(runId, [barrier.id], { onCommitFailure: 'skip', log: '[hsq] card barrier reconcile cancel failed' });
     }

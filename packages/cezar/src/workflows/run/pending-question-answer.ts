@@ -248,3 +248,56 @@ export type AnswerPendingQuestionResult =
  *  Continue carries a pick, and a Continue needs the session closed. Stop is no way there: it
  *  cancels the task and clears its question cards. The idle close ends the session and keeps them. */
 export const LIVE_SESSION_PICK_REFUSAL = 'The session is live: answer without a runner, model or effort pick. Change them with Continue after the session idle-closes.';
+
+/** A message answer uses a fresh submit token, never the caller's retry ID. The binding lives
+ * on the card, so reopening strips it and replacing a checkpoint cannot erase its receipt. */
+export interface CardMessageAttempt {
+  readonly text: string;
+  readonly token: string;
+  readonly cardId: string;
+  readonly askSeq: number;
+  readonly runId: string;
+}
+
+export function messageBinding(attempt: Omit<CardMessageAttempt, 'text'>): string {
+  return uuidFrom(`card-message:${attempt.runId}:${attempt.cardId}:${attempt.askSeq}:${attempt.token}`);
+}
+
+function currentMessageCard(run: RunRecord | undefined, attempt: CardMessageAttempt) {
+  const card = run?.cards?.find(entry => entry.id === attempt.cardId);
+  return run?.id === attempt.runId && card?.kind === 'question' && card.phase === 'submitting'
+    && card.submitToken === attempt.token && card.payload.askSeq === attempt.askSeq
+    && card.submittedValues?.messageBinding === messageBinding(attempt) && card.submittedValues.acceptedMessage === undefined
+    ? card : undefined;
+}
+
+/** A binding or preparation write may synchronously trigger Stop. Recheck at each handoff. */
+export function canHandOffMessage(store: RunStore, attempt: CardMessageAttempt): boolean {
+  if (store.unavailable || store.claims.writeRefusal(attempt.runId)) return false;
+  const run = store.getRun(attempt.runId);
+  return !!run && !run.stopping && ['queued', 'running', 'waiting'].includes(run.status)
+    && !!currentMessageCard(run, attempt);
+}
+
+export function messageReceiptPatch(run: RunRecord | undefined, attempt: CardMessageAttempt, via: 'live' | 'continue') {
+  const card = currentMessageCard(run, attempt);
+  if (!run?.cards || !card) {
+    throw new Error('Question message attempt is no longer current');
+  }
+  return { cards: run.cards.map(entry => entry === card ? {
+    ...card, submittedValues: { ...card.submittedValues, acceptedMessage: via, messageAnswer: attempt.text },
+  } : entry) };
+}
+
+/** Only the synchronous send stack owns these tokens. A store notification can re-enter
+ * card reconciliation before the wire returns or before its receipt has committed. */
+const sendingMessages = new Set<string>();
+
+export function whileSendingMessage<T>(token: string, send: () => T): T {
+  sendingMessages.add(token);
+  try { return send(); } finally { sendingMessages.delete(token); }
+}
+
+export function sendingMessage(token: string | undefined): boolean {
+  return token !== undefined && sendingMessages.has(token);
+}

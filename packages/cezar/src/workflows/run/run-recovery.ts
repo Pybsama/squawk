@@ -4,7 +4,9 @@ import { isPrWait } from '../../runs/wait-helpers.ts';
 import type { WaitEngine } from './wait-engine.ts';
 import { WAIT_KINDS } from './wait-kinds.ts';
 import { atContinue } from './launch-read-resolver.ts';
+import { hasBlockingOpenCard } from '@open-mercato/cezar-contract/cards';
 import { isUsageLimitHold } from '@open-mercato/cezar-contract/usage-limit-hold';
+import { hasRegisteredRunProcess } from '../../core/process-usage.ts';
 import { hasLiveInboxClaim } from '../../core/agent-input-queue.ts';
 import { holdsOwedResults, isSquawkHumanWait, openWaits } from '../waits.ts';
 import type { TaskScratchCleanup } from '../../runs/scratch-cleanup.ts';
@@ -12,16 +14,17 @@ import type { HumanWaits } from './human-waits.ts';
 import type { InboxClaims } from './inbox-claims.ts';
 import type { TaskOrphans } from './task-orphans.ts';
 import { hasPendingHumanAsk, pendingHumanAskSeq } from './pending-ask-facts.ts';
-import { retireStaleQueuedAnswers } from './pending-question-answer.ts';
+import { retireStaleAnswerContinuation, retireStaleQueuedAnswers } from './pending-question-answer.ts';
 import { ciWorkflowResumeStepIndex } from './workflow-position.ts';
 import type { RunRecord } from '../../runs/store.ts';
 import type { RunLookup } from '../../runs/ports.ts';
 import { familyRecordIdOf, isFamilyRecord, supervisedByFamilyRecord, supervisorIdOf } from '../../runs/task-rights.ts';
 import type { FacadeHost, RunModuleContext } from './types.ts';
-import { familyOf, rootFinishRequested, workerExecutionStopped } from './run-guards.ts';
+import { archivedMessageResults, canReconcileMessage, holdFailedMessageResults, recoverWorkerMessageAnswers, repairMessageAnswers } from './question-card-bridge.ts';
+import { claimRunFamily, executionBlockedByRootFinish, familyOf, rootFinishRequested, workerExecutionStopped } from './run-guards.ts';
 import type { FamilyReconciler } from './family-reconciler.ts';
 import type { QuestionSettlement } from './question-settlement.ts';
-import type { WorkerQuestions } from './worker-questions.ts';
+import { isSupervisorQuestionNotice, questionNoticeId, type WorkerQuestions } from './worker-questions.ts';
 import type { AutoResumeScheduler } from './auto-resume.ts';
 import type { TaskExecutions } from './task-executions.ts';
 import type { RunControl } from './run-control.ts';
@@ -107,10 +110,22 @@ export interface RunRecoveryPeers {
   readonly workerExecutions: Pick<TaskExecutions, 'isStopped'>;
   readonly runControl: Pick<RunControl, 'reviveQueuedRun' | 'requeueInterruptedRun' | 'checkpointRestartContext'>;
   readonly inputDelivery: Pick<InputDelivery, 'answerRoutedQuestion'>;
-  readonly wakeAdmission: Pick<WakeAdmission, 'queueWaitWake' | 'owesWake'>;
+  readonly wakeAdmission: Pick<WakeAdmission, 'queueWaitWake' | 'owesWake' | 'owedWakeInputIds'>;
   readonly runFinish: Pick<RunFinish, 'settleRequestedRootFinish' | 'settleSuccess'>;
   readonly cardController?: Pick<CardController, 'reconcileAll'> | undefined;
   readonly line: Pick<RunLine, 'pump'>;
+}
+
+/** Delivery alone is not acknowledgement. The opening turn consumes the input
+ * and clears its checkpoint together. A wake pointer never owns an agent ID. */
+function workerOpeningOwner(run: RunRecord, opening: NonNullable<RunRecord['continuationMessage']>) {
+  if (opening.agentInputId) {
+    const input = run.agentInputs?.find(entry => entry.id === opening.agentInputId);
+    if (!input || opening.waitWake || (input.conversation && input.conversation.recipientRunId !== run.id)) return 'invalid';
+    return input.consumedAt ? 'consumed' : 'interrupted';
+  }
+  if (opening.waitWake && opening.origin !== 'human') return 'scheduler';
+  return 'interrupted';
 }
 
 export class RunRecovery {
@@ -266,6 +281,8 @@ export class RunRecovery {
   /** Recovery's first pass over the live set: the input state a dead controller left behind. */
   private recoverUnreadInputs(inScope: (run: RunRecord) => boolean): void {
     for (const run of this.context.store.queries.listRuns().filter(inScope)) {
+      // The first publish can synchronously cancel a failed run's open waits.
+      this.repairInterruptedAnswers(run);
       // A restarted controller cannot answer an old transport's permission RPC.
       if (!this.facade.isActive(run.id) && run.hasPendingPermission) {
         // A permission wait interrupted an unfinished native turn. Route it
@@ -479,13 +496,10 @@ export class RunRecovery {
    * A `waiting` run that did not park. Returns the settlement the loop must await, else
    * `undefined`.
    */
-  private recoverClosedWaitingRun(run: RunRecord): Promise<void> | undefined {
-    // Waiting is durable human attention for roots and ordinary top-level
-    // runs. A worker reaches here only when it has neither a recoverable ask
-    // nor a worker wait; preserving that record would strand both it and its
-    // parent because workers cannot accept an ordinary inactive Continue.
-    if (run.delegation?.role !== 'worker' ||
-      run.agentInputs?.some(input => !input.deliveredAt && hasLiveInboxClaim(input))) return undefined;
+  private recoverClosedWaitingRun(found: RunRecord): Promise<void> | undefined {
+    const store = this.context.store;
+    const run = store.getRun(found.id);
+    if (!run || run.delegation?.role !== 'worker' || run.status !== 'waiting' || this.workerHeld(run)) return undefined;
     if (run.invalidAsk) {
       this.failRecoveredInvalidAsk(run);
       return undefined;
@@ -499,6 +513,48 @@ export class RunRecovery {
         : `Squawk restarted — could not resume worker CI recovery (${resumed.error ?? 'unknown'})` });
       return undefined;
     }
+    const current = this.closedWorkerWork(run);
+    if (!current) return undefined;
+    if (atContinue.checkpoint(current) || current.queuedMessages?.length) {
+      this.recoverInterruptedRun(current);
+      return undefined;
+    }
+    return this.settleClosedWorker(current);
+  }
+
+  private workerHeld(run: RunRecord): boolean {
+    const store = this.context.store;
+    return !!(run.archived || run.stopping || store.unavailable || isUsageLimitHold(run) || run.waits?.length ||
+      hasBlockingOpenCard(run) || hasRegisteredRunProcess(run.id) || this.facade.isActive(run.id) ||
+      run.agentInputs?.some(input => hasLiveInboxClaim(input)) || this.workerStopped(run.id) ||
+      executionBlockedByRootFinish(store, run) || !claimRunFamily(store, run));
+  }
+
+  /** A checkpoint owns its turn until acknowledgement. Only a scheduler pointer
+   * depends on a separate wake source. Never infer work from old question cards. */
+  private closedWorkerWork(run: RunRecord): RunRecord | undefined {
+    const store = this.context.store;
+    const opening = atContinue.checkpoint(run);
+    if (opening) {
+      const retired = retireStaleAnswerContinuation(store, (id, req) => this.peers.workerQuestions.retireUnreadParentQuestion(id, req), run.id, opening);
+      if (!retired) {
+        const owner = workerOpeningOwner(run, opening);
+        if (owner === 'interrupted') return run;
+        if (owner === 'invalid') {
+          store.move(run.id, 'fail', { error: 'Cannot verify the worker opening input. Continue with a new instruction.' });
+          return undefined;
+        }
+        // Clear only the pointer. The scheduler rebuilds its batch from current
+        // obligations, and a consumed input must not absorb a later human message.
+        store.updateRun(run.id, { continuationMessage: undefined });
+      }
+    }
+    const current = store.getRun(run.id);
+    if (!current || this.peers.wakeAdmission.owesWake(current)) return undefined;
+    return current;
+  }
+
+  private settleClosedWorker(run: RunRecord): Promise<void> {
     const finishedAt = new Date().toISOString();
     for (const step of run.steps) {
       if (step.status === 'waiting' || step.status === 'running') {
@@ -517,9 +573,9 @@ export class RunRecovery {
     this.context.store.move(run.id, 'fail', { error: 'invalid structured question' });
   }
 
-  /** A `running` run whose process died mid-turn. */
+  /** A process died mid-turn or before delivering a parked worker’s saved input. */
   private recoverInterruptedRun(found: RunRecord): void {
-    // `running`: the process died mid-turn. Mark it interrupted (the state
+    // Mark the disconnected run interrupted (the state
     // continueRun expects), then pick the work back up from the last session.
     const run = this.peers.runControl.checkpointRestartContext(found);
     const interruptedStepId = run.currentStepId;
@@ -546,6 +602,48 @@ export class RunRecovery {
     for (const run of this.context.store.queries.listRuns().filter(inScope)) if (supervisorIdOf(run) !== undefined) this.peers.inputDelivery.answerRoutedQuestion(run.id);
   }
 
+  private repairInterruptedAnswers(run: RunRecord): void {
+    const store = this.context.store;
+    if (run.archived && run.status !== 'failed') return;
+    if (!run.cards?.some(card => card.kind === 'question' && (card.submittedValues?.messageBinding || card.outcomeData?.messageBinding))) return;
+    if (store.unavailable || !canReconcileMessage(run) || this.facade.isActive(run.id)) return;
+    if (this.workerStopped(run.id) || executionBlockedByRootFinish(store, run) || !claimRunFamily(store, run)) return;
+    if (run.status === 'failed') holdFailedMessageResults(run, this.peers.waitEngine);
+    // Continue beside an unanswered card can leave it without a wait. Once submitted
+    // it no longer appears in the open-card scan, so repair its history here too.
+    if (run.archived) return;
+    repairMessageAnswers(store, run.id);
+    if (run.delegation?.role === 'worker' && run.status !== 'failed') this.repairWorkerAnswers(run);
+  }
+
+  /** Finish a live worker's answer before either family member decides how to resume.
+   * Parking first would turn an interrupted running step into a closed waiting one. */
+  private repairWorkerAnswers(run: RunRecord): void {
+    const store = this.context.store;
+    const supervisorId = supervisorIdOf(run);
+    if (!supervisorId || store.claims.writeRefusal(supervisorId)) return;
+    const supervisor = store.getRun(supervisorId);
+    if (!supervisor || familyOf(supervisor) !== familyOf(run) || this.workerStopped(supervisorId)) return;
+    if (!canReconcileMessage(supervisor) || (supervisor.status === 'failed' && !supervisedByFamilyRecord(run))) return;
+    const root = store.getRun(familyOf(run));
+    if (!isFamilyRecord(root) || !canReconcileMessage(root)) return;
+    recoverWorkerMessageAnswers(store, this.peers.waitEngine, run.id, askSeq => {
+      const id = questionNoticeId(run.id, askSeq);
+      const notice = store.getRun(supervisorId)?.agentInputs?.find(input => input.id === id);
+      if (notice && isSupervisorQuestionNotice(notice)) this.peers.workerQuestions.retireUnreadParentQuestion(supervisorId, id);
+    });
+  }
+
+  /** Archive repair can resolve a sibling result without authorizing a Continue.
+   * Leave it owed, but never suppress a different wait, message or routed answer. */
+  private queueRecoveredWait(run: RunRecord): void {
+    if (run.archived) {
+      const held = archivedMessageResults(this.context.store, run);
+      if (held.size && this.peers.wakeAdmission.owedWakeInputIds(run).every(id => held.has(id))) return;
+    }
+    this.peers.wakeAdmission.queueWaitWake(run.id);
+  }
+
   /** Re-arms each live run's waits, or queues the wake it owes. */
   private rearmRecoveredWakes(): void {
     for (const run of this.context.store.queries.listRuns()) {
@@ -553,7 +651,7 @@ export class RunRecovery {
       // that owes results keeps them for a human, and its open waits still resolve without a wake.
       if (run.waits?.length && holdsOwedResults(run)) this.peers.waitEngine.rearm(run);
       else if (run.waits?.length && !['running', 'waiting', 'queued'].includes(run.status)) this.peers.waitEngine.cancelAll(run.id);
-      else if (run.waits?.length) this.peers.wakeAdmission.queueWaitWake(run.id);
+      else if (run.waits?.length) this.queueRecoveredWait(run);
       // A message the recovery window held back is a wake of its own (hearsay-tools/cezarion#1235).
       else if (['running', 'waiting', 'queued'].includes(run.status) && this.peers.wakeAdmission.owesWake(run)) this.peers.wakeAdmission.queueWaitWake(run.id);
       // The wake above may carry the answer that closed a question: the wait it needed goes now.

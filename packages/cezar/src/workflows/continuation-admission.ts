@@ -1,8 +1,9 @@
 import { latestSessionStep, sessionRunner } from '@open-mercato/cezar-contract/run-predicates';
+import type { CardMessageAttempt } from './run/pending-question-answer.ts';
 import type { Home } from '../home/home.ts';
 
 import { AGENT_MODELS_LOCKED_ERROR, agentModelsLocked } from '../core/agent-model-policy.ts';
-import { SPAWN_NEXT } from '../runs/worker-execution.ts';
+import { admissibleExecution, admissionRefusal, SPAWN_NEXT, type WorkerExecution } from '../runs/worker-execution.ts';
 import { modelConflictsWithRunner } from '../core/model-presets.ts';
 import { type WorkerStepIdentity, WorkerIdentityError, removedRunnerStepAfter } from '../core/execution-identity.ts';
 import type { QueuedMessage, RunRecord, StepState } from '../runs/store.ts';
@@ -34,6 +35,8 @@ export type ContinueRunOptions = {
   effort?: string | undefined;
   /** The parent reply this continuation delivers as the answer to a routed question. */
   answerInputId?: string;
+  /** Internal binding of a human message answer, independent of the parent input. */
+  cardMessage?: CardMessageAttempt;
   /** A provider-error retry of a run that never recorded a session starts a fresh one
    *  (hearsay-tools/squawk#3337). */
   freshSession?: true;
@@ -217,6 +220,8 @@ export interface AdmissionReads {
   pendingFallback(): boolean;
   pendingAsk(): boolean;
   rootFinishing(run: RunRecord): boolean;
+  workerExecution(): WorkerExecution | undefined;
+  canResumeWorkerWake(run: RunRecord): boolean;
   ciStepIndex(run: RunRecord): number;
   untouched(run: RunRecord): boolean;
   sessionId(step: StepState | undefined): string | undefined;
@@ -348,7 +353,14 @@ export class ContinuationChecks {
   }
 
   private waitingProcessRefusal(run: RunRecord): ContinuationRefusal | undefined {
-    if (run.status === 'waiting' && hasRegisteredRunProcess(this.runId)) return { ok: false, error: 'cannot continue a waiting run' };
+    if (run.status !== 'waiting' || !hasRegisteredRunProcess(this.runId)) return;
+    // A live wait owns the refusal. Only a closed worker needs the prior
+    // generation's diagnostic. Neither path releases the process hold.
+    if (run.delegation?.role === 'worker' && !run.waits?.length) {
+      try { admissibleExecution(this.reads.workerExecution(), 'worker'); }
+      catch (error) { return admissionRefusal(error, 'worker execution checkpoint unavailable'); }
+    }
+    return { ok: false, error: 'cannot continue a waiting run' };
   }
 
   private rootFinishRefusal(run: RunRecord): ContinuationRefusal | undefined {
@@ -367,7 +379,8 @@ export class ContinuationChecks {
   private waitingRunCanContinue(run: RunRecord): boolean {
     return run.status === 'waiting' && !this.reads.active() && ((!hasRegisteredRunProcess(this.runId) &&
       isRootTask(run)) ||
-      (this.defer && run.delegation?.role === 'worker' && (!!run.waits?.length || this.reads.ciStepIndex(run) >= 0)));
+      (this.defer && run.delegation?.role === 'worker' && (!!run.waits?.length || this.reads.ciStepIndex(run) >= 0 ||
+        (this.opts.waitWake === true && this.reads.canResumeWorkerWake(run)))));
   }
 
   private checkSession(run: RunRecord, identity: WorkerStepIdentity | undefined) {
