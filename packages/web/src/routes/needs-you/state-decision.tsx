@@ -1,6 +1,5 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { RotateCcwIcon } from 'lucide-react'
 import { useEffect, useLayoutEffect } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ApiRun } from '@open-mercato/cezar-api-client'
 import { toRunSummary } from '@open-mercato/cezar-api-client/contract/runs'
 import { archiveRun } from '@/api/client'
@@ -14,11 +13,13 @@ import { Textarea } from '@/components/ui/textarea'
 import { toast } from '@/components/ui/toaster'
 import { needsYouGroups, type NeedsYouRow } from '@/lib/needs-you-model'
 import { DecisionWrite, useDecisionMutation } from '@/lib/decision-write'
-import { useDecisionDelivery } from './decision-delivery'
+import { useDecisionDraft } from '@/lib/decision-drafts'
 import { ReviewPanel } from '@/routes/task-thread/review-panel'
 import { useFinishRun } from '@/routes/task-thread/use-finish-run'
 import { runTitle } from '@/lib/task-groups'
-import { stateVersion, useDecisionDraft } from '@/lib/decision-drafts'
+import { ContinueForm } from '@/routes/hangar/continue-form'
+import { useDecisionDelivery } from './decision-delivery'
+import { stateVersion } from '@/lib/decision-drafts'
 
 function Reply({
   run,
@@ -84,93 +85,41 @@ function Reply({
   )
 }
 
-function Failure({
-  record,
-  run,
-  onResolved,
-  version,
-}: {
-  version: string
-  record: { projectId: string; runId: string; blockingReason: string }
+/** A failed task that is on Tower because it has an open card. */
+function Failure({ run, projectId, title, version, onResolved }: {
   run: ApiRun
+  projectId: string
+  /** What the row says already. */
+  title: string
+  version: string
   onResolved: () => void
 }) {
   const queryClient = useQueryClient()
   const mutate = useDecisionMutation()
-  const delivery = useDecisionDelivery(run, record.projectId)
-  const { draft, update, clear } = useDecisionDraft(record.projectId, record.runId, 'failed', version)
-  const retryNote = draft.text
+  const store = useDecisionDraft(projectId, run.id, 'failed', version)
+  const done = (words: string) => {
+    store.clear()
+    toast(words)
+    onResolved()
+  }
   const archive = useMutation({
-    mutationFn: () => archiveRun(runAddress(record.runId, { projectId: record.projectId }), true),
+    mutationFn: () => archiveRun(runAddress(run.id, { projectId }), true),
     onSuccess: () => {
-      clear()
-      toast('Failed task archived.')
-      void queryClient.invalidateQueries({ queryKey: queryKeys.runs.list(record.projectId) })
-      onResolved()
+      done('Failed task archived.')
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runs.list(projectId) })
     },
   })
-  const retry = async () => {
-    const prompt = retryNote.trim() || 'Continue and resolve the failure.'
-    const error = await delivery.send(prompt)
-    if (error === undefined) {
-      toast('Task resumed.')
-      clear()
-      onResolved()
-    }
-  }
-  const errorMessage = run.error !== record.blockingReason ? run.error : undefined
-  return (
-    <div data-slot="failed-triage" className="flex flex-col gap-3">
-      {errorMessage ? <div className="rounded-lg border border-danger/40 bg-card-2 p-3.5">
-        <p className="text-xs font-semibold text-signal-word-red">Failure details</p>
-        <pre className="mt-2 overflow-x-auto font-mono text-xs whitespace-pre-wrap text-foreground">
-          {errorMessage}
-        </pre>
-      </div> : null}
-      {delivery.mode !== 'unavailable' ? (
-        <div className="flex flex-col gap-2">
-          <label htmlFor="retry-note" className="text-xs font-medium text-foreground">
-            Retry instruction (optional)
-          </label>
-          <Textarea
-            id="retry-note"
-            rows={2}
-            placeholder="Leave blank to continue and resolve the failure…"
-            value={retryNote}
-            disabled={delivery.isPending || delivery.blockedBy !== undefined}
-            onChange={(event) => update(previous => ({ ...previous, text: event.target.value }))}
-            className="bg-card text-base md:text-[13px]"
-          />
-          {delivery.reason ? <p className="text-xs text-muted-foreground">{delivery.reason}</p> : null}
-          {delivery.error ? <p role="alert" className="text-xs text-semantic-red">{delivery.error}</p> : null}
-        </div>
-      ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        {delivery.mode !== 'unavailable' ? (
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            disabled={delivery.isPending || delivery.blockedBy !== undefined}
-            onClick={() => void retry()}
-          >
-            <RotateCcwIcon aria-hidden="true" className="size-3.5" />
-            Retry task
-          </Button>
-        ) : null}
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={archive.isPending}
-          onClick={() => mutate(archive, undefined)}
-        >
-          <ArchiveIcon aria-hidden="true" className="size-3.5" />
-          Archive
-        </Button>
-      </div>
-    </div>
-  )
+  return <div data-slot="failed-triage" className="flex flex-col gap-3">
+    {run.error && run.error !== title ? <div className="rounded-lg border border-danger/40 bg-card-2 p-3.5">
+      <p className="text-xs font-semibold text-signal-word-red">Failure details</p>
+      <pre className="mt-2 overflow-x-auto font-mono text-xs whitespace-pre-wrap text-foreground">{run.error}</pre>
+    </div> : null}
+    <ContinueForm run={run} address={{ projectId }} draft={store} action="Retry task" onSent={() => done('Task resumed.')}>
+      <Button type="button" variant="outline" disabled={archive.isPending} onClick={() => mutate(archive, undefined)}>
+        <ArchiveIcon aria-hidden="true" className="size-3.5" /> Archive
+      </Button>
+    </ContinueForm>
+  </div>
 }
 
 type DetailNotice = { setDetailStale: (shown: boolean) => void; dismiss: () => void }
@@ -208,7 +157,7 @@ export function StateDecision({ projectId, runId, row, version, onResolved, setD
   if (!current || (row.kind !== 'review' && stateVersion(summary, row.kind) !== version)) return <StaleDetail setDetailStale={setDetailStale} dismiss={dismiss} />
   return <DecisionWrite title={runTitle(run)} identity={[projectId, runId, row.kind, version]}>
     {row.kind === 'review' ? <ReviewPanel run={run} projectId={projectId} onResolved={onResolved} />
-      : row.kind === 'failed' ? <Failure record={{ projectId, runId, blockingReason: row.title }} run={run} version={version} onResolved={onResolved} />
+      : row.kind === 'failed' ? <Failure projectId={projectId} title={row.title} run={run} version={version} onResolved={onResolved} />
       : <Reply run={run} projectId={projectId} version={version} onResolved={onResolved} />}
   </DecisionWrite>
 }

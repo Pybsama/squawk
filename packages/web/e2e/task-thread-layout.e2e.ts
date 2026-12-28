@@ -34,7 +34,9 @@ let bootProject: string
 const scoped = (path: string) => `/p/${bootProject}${path}`
 
 beforeAll(async () => {
-  dataRoot = seedThreadDataRoot('cezar-e2e-thread-layout-', [RUN, LONG_RUN, ...TYPO_RUNS, STEP_RUN])
+  // Read results: an unread one stands above the list, and this spec opens its tasks from the list.
+  const runs = [RUN, LONG_RUN, ...TYPO_RUNS, STEP_RUN].map(run => ({ ...run, seenAt: run.finishedAt }))
+  dataRoot = seedThreadDataRoot('cezar-e2e-thread-layout-', runs)
   server = spawnFixtureServer([squawkCli, 'serve', '--repo', dataRoot, '--port', '0', '--no-open'],
     { env: fixtureServeEnv(dataRoot), stdio: 'ignore' },
   )

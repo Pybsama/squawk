@@ -2,7 +2,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import * as React from 'react'
 import type { CockpitTaskFilterItem, RunSummary, RunnersResponse } from '@open-mercato/cezar-api-client'
 
-import { archiveFinished, markAllRunsSeen, patchRun } from '@/api/client'
+import { archiveFinished, patchRun, setRunRead } from '@/api/client'
 import {
   queryKeys,
   useHealth,
@@ -12,14 +12,13 @@ import {
   useReferenceProjectId,
   useRuns,
 } from '@/api/queries'
-import { projectAddress } from '@/api/run-address'
+import { projectAddress, runAddress } from '@/api/run-address'
 import { useRunners } from '@/api/runners'
 import { useRunCacheWriter } from '@/api/use-run-cache-writer'
 import { useStableArchiveOne } from '@/components/sidebar-archive'
 import { toast } from '@/components/ui/toaster'
 import { useCockpitTaskFilters } from '@/lib/capabilities'
 import { useProjectPath } from '@/lib/project-router'
-import { unreadDoneCount } from '@/lib/read-state'
 import { taskColumnsForCapabilities } from '@/lib/task-columns'
 import { ARCHIVED_WINDOW, isFinishedOrArchived, listCounts, withArchivedPages, type ListView } from '@/lib/task-groups'
 import { projectRunToTaskModel, startOfLocalDay } from '@/lib/task-model'
@@ -38,6 +37,8 @@ import { useNow } from '@/lib/use-now'
 import { revealedBySearch, useTaskListFoldsFromUrl } from '@/lib/use-task-list-folds'
 import { useTaskTableColumns } from '@/lib/use-task-table-columns'
 import { FinishedPage } from './finished-page'
+import { WorkspaceUnreadNotice } from './global-tasks-states'
+import { resultPlace, unreadResults } from './hangar/hangar-model'
 import type { FinishedEmpty, FinishedFixed, FinishedLoad, FinishedSource } from './finished-source'
 import {
   ArchivedOlder,
@@ -81,7 +82,6 @@ export interface ProjectFinishedData
   foldScope: string
   archiveFinished: (filter: string | undefined) => void
   archivePending: boolean
-  markAllRead: (filter: string | undefined) => void
   rename: (id: string, title: string) => void
 }
 
@@ -140,7 +140,7 @@ function useProjectFinishedData(): ProjectFinishedData {
 
 function useProjectWrites(): Pick<
   ProjectFinishedData,
-  'actions' | 'archiveFinished' | 'archivePending' | 'markAllRead' | 'rename'
+  'actions' | 'archiveFinished' | 'archivePending' | 'rename'
 > {
   const writer = useRunCacheWriter()
   const queryClient = useQueryClient()
@@ -149,8 +149,8 @@ function useProjectWrites(): Pick<
     onSuccess: () => writer.invalidateAfter('runs', () => projectAddress()),
     onError: (error: Error) => toast(error.message, { tone: 'danger' }),
   })
-  const markAllRead = useMutation({
-    mutationFn: (filter?: string) => markAllRunsSeen(filter),
+  const markRead = useMutation({
+    mutationFn: ({ id, read }: { id: string; read: boolean }) => setRunRead(runAddress(id, { projectId: projectAddress().projectId }), read),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.runs.all }),
     onError: (error: Error) => toast(error.message, { tone: 'danger' }),
   })
@@ -165,9 +165,10 @@ function useProjectWrites(): Pick<
     () => ({
       archive: (row) => archiveOne(row.run),
       togglePin: (row, pinned) => pinRun({ id: row.runId, pinned }),
-      busy: false,
+      setRead: (row, read) => markRead.mutate({ id: row.runId, read }),
+      busy: markRead.isPending,
     }),
-    [archiveOne, pinRun],
+    [archiveOne, markRead, pinRun],
   )
   return {
     actions,
@@ -175,7 +176,6 @@ function useProjectWrites(): Pick<
       if (!archive.isPending) archive.mutate(filter)
     },
     archivePending: archive.isPending,
-    markAllRead: (filter) => markAllRead.mutate(filter),
     rename: React.useCallback((id: string, title: string) => renameRun({ id, title }), [renameRun]),
   }
 }
@@ -199,13 +199,20 @@ export function useProjectFinishedSource(data: ProjectFinishedData): FinishedSou
     [all, view, origin, pages, total, taskFilters],
   )
   const today = startOfLocalDay(data.now)
-  const rows = React.useMemo(
-    () =>
-      listed.map((run) =>
-        projectRunToTaskModel({ run, runners, now: today, showTokens: metrics.tokens, showCost: metrics.cost }),
-      ),
-    [listed, runners, today, metrics.tokens, metrics.cost],
+  const toRow = React.useCallback(
+    (run: RunSummary) =>
+      projectRunToTaskModel({ run, runners, now: today, showTokens: metrics.tokens, showCost: metrics.cost }),
+    [runners, today, metrics.tokens, metrics.cost],
   )
+  const rows = React.useMemo(() => listed.filter((run) => resultPlace(run) !== 'unread').map(toRow), [listed, toRow])
+  const allUnread = React.useMemo(
+    () => unreadResults(all.filter((run) => resultPlace(run) === 'unread').map(toRow)),
+    [all, toRow],
+  )
+  const shownUnread = React.useMemo(() => {
+    const ids = new Set(listed.map((run) => run.id))
+    return allUnread.filter((row) => ids.has(row.runId))
+  }, [allUnread, listed])
   const resourceColumns = React.useMemo(
     () => taskColumnsForCapabilities({ tokens: metrics.tokens, cost: metrics.cost }),
     [metrics.tokens, metrics.cost],
@@ -217,23 +224,31 @@ export function useProjectFinishedSource(data: ProjectFinishedData): FinishedSou
     load: projectLoad(data),
     now: data.now,
     rows,
+    unread: {
+      scope: data.foldScope,
+      all: allUnread,
+      shown: shownUnread,
+      unreadable: data.error === undefined ? [] : [projectAddress().projectId],
+      incomplete: false,
+    },
+    // The rows of the last good read stay on the page, so the page says that they can be old.
+    notices: runs !== undefined && data.error !== undefined
+      ? <WorkspaceUnreadNotice unread={[typeof data.scope.label === 'string' ? data.scope.label : 'this project']} onRetry={data.retry} />
+      : undefined,
     view,
     setView: url.setView,
     scope: data.scope,
     newTaskTo: useProjectPath()('/new'),
     tabCounts: counts.tabs,
     count:
-      rows.length > 0
-        ? { text: resultCaption(rows.length, counts.incomplete, needle), quiet: needle === '' && !counts.incomplete }
+      listed.length > 0
+        ? { text: resultCaption(listed.length, counts.incomplete, needle), quiet: needle === '' && !counts.incomplete }
         : undefined,
     search: { text: query, set: setQuery },
     origin: { value: origin, set: url.setOrigin, counts: counts.origins, filters: taskFilters, known: originsKnown },
     bulk: {
-      unread: counts.unread,
       finished: counts.finished,
       archivePending: data.archivePending,
-      markReadPending: false,
-      onMarkAllRead: () => data.markAllRead(originFilterParam(origin)),
       onArchiveFinished: () => data.archiveFinished(originFilterParam(origin)),
     },
     folds: useTaskListFoldsFromUrl(data.foldScope, view, revealedBySearch(query), () => setQuery('')),
@@ -246,7 +261,7 @@ export function useProjectFinishedSource(data: ProjectFinishedData): FinishedSou
       setQuery('')
       url.setOrigin('all')
     }),
-    footer: needle === '' ? projectFooter(rows.length, view) : undefined,
+    footer: needle === '' ? projectFooter(listed.length, view) : undefined,
     resourceTable: { columns: resourceColumns, Table: TaskResourceTable },
     afterList: view === 'archived' && pages ? <ArchivedOlder pages={pages} /> : null,
   }
@@ -311,7 +326,6 @@ function countProjectRuns({
     origins: originCounts(withPages, view, taskFilters),
     incomplete: view === 'archived' && listCounts(all).archived >= ARCHIVED_WINDOW && pages?.hasMore !== false,
     finished: finishedRunCount(scoped),
-    unread: unreadDoneCount(scoped),
   }
 }
 

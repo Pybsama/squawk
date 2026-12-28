@@ -14,8 +14,6 @@ export interface NeedsYouRow {
 
 export interface NeedsYouGroup {
   run: RunSummary
-  /** Only the separate Failed section. Failures with open cards stay in the main list. */
-  failed: boolean
   rows: NeedsYouRow[]
   since: string
 }
@@ -65,22 +63,19 @@ export function needsYouGroups(runs: readonly RunSummary[]): NeedsYouGroup[] {
   for (const run of runs) {
     if (run.archived || isOwnedWorker(run)) continue
     const tier = needsYouTier(run)
-    if (tier === null && run.status !== 'failed') continue
-    const since = (tier === null ? undefined : needsYouSince(run)) ?? run.finishedAt ?? run.startedAt ?? run.createdAt
+    // A failed task with an open card has a tier. Every other failed task is a result, on Hangar.
+    if (tier === null) continue
+    const since = needsYouSince(run) ?? run.finishedAt ?? run.startedAt ?? run.createdAt
     ranked.push({
-      tier: tier ?? Number.MAX_SAFE_INTEGER,
-      group: { run, failed: tier === null, rows: decisionRows(run), since },
+      tier,
+      group: { run, rows: decisionRows(run), since },
     })
   }
   ranked.sort((a, b) => a.tier - b.tier || Date.parse(a.group.since) - Date.parse(b.group.since))
   return ranked.map(entry => entry.group)
 }
 
-/** Total actionable decision rows across non-failed groups (cardless failures stay out of the amber badge). */
+/** Every row that waits for the user: the amber badge. */
 export function needsYouDecisionCount(runs: readonly RunSummary[]): number {
-  let total = 0
-  for (const group of needsYouGroups(runs)) {
-    if (!group.failed) total += group.rows.length
-  }
-  return total
+  return needsYouGroups(runs).reduce((total, group) => total + group.rows.length, 0)
 }

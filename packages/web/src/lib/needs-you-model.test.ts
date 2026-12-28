@@ -51,10 +51,10 @@ describe('needsYouGroups', () => {
     ]
     const groups = needsYouGroups(runs)
     expect(groups.map(group => group.run.id)).toEqual([
-      'permission', 'question', 'new reply', 'review', 'operator', 'optional', 'failure',
+      'permission', 'question', 'new reply', 'review', 'operator', 'optional',
     ])
-    expect(groups.filter(group => !group.failed)).toHaveLength(listCounts(runs).waiting)
-    expect(groups.at(-1)).toMatchObject({ failed: true, since: early, rows: [{ kind: 'failed', required: false }] })
+    expect(groups).toHaveLength(listCounts(runs).waiting)
+    expect(groups.some(group => group.run.id === 'failure')).toBe(false)
   })
 
   it('distinguishes shown replies from parsed questions after summary serialization', () => {
@@ -116,7 +116,7 @@ describe('needsYouGroups', () => {
   it('keeps failure with an open card in the main list', () => {
     const failed = run('failed', { status: RUN_STATUS.failed, finishedAt: late, error: 'Stopped', openCards: [manual] })
     expect(needsYouGroups([failed])).toMatchObject([{
-      run: failed, failed: false, since: late,
+      run: failed, since: late,
       rows: [{ kind: 'failed', title: 'Stopped', required: false }, { card: manual }],
     }])
   })

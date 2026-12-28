@@ -25,6 +25,7 @@ import { originCounts } from '@/lib/task-origin'
 import { useNow } from '@/lib/use-now'
 import { revealedBySearch, useTaskListFolds } from '@/lib/use-task-list-folds'
 import { FinishedPage } from './finished-page'
+import { resultPlace, unreadResults } from './hangar/hangar-model'
 import type { FinishedEmpty, FinishedFixed, FinishedLoad, FinishedSource } from './finished-source'
 import { FilterBar, FiltersToggleButton } from './global-tasks-filter-bar'
 import { useGlobalBulkActions } from './global-tasks-hosts'
@@ -62,6 +63,8 @@ const WORKSPACE_LIST: FinishedFixed = {
   },
 }
 
+const NO_PROJECTS: readonly string[] = []
+
 type WorkspaceData = ReturnType<typeof useWorkspaceTasksBootstrap>
 
 /** The workspace's Finished page at `/finished` (hearsay-tools/squawk#4377). */
@@ -73,10 +76,11 @@ function useWorkspaceFinishedSource(): FinishedSource {
   const data = useWorkspaceTasksBootstrap({ preserveRenderer: true })
   const { filters, metrics, originsKnown, projects, remote, setQueryDraft, taskFilters, taskTableColumns, view } = data
   const now = useNow(30_000)
-  const { tasks, visible, rows, sections } = useWorkspaceRows(data, now)
+  const { tasks, visible, rows, allUnread, shownUnread, sections } = useWorkspaceRows(data, now)
   const { tabCounts, originTotals } = useWorkspaceCounts(tasks, visible, filters, view, taskFilters)
   const truncated = useTruncatedProjects(data)
-  const unread = useUnreadProjects(data)
+  const unreadProjects = useUnreadProjects(data)
+  const unreadable = data.index.data?.unread
   const origin = filters.origin ?? 'all'
   const bulk = useGlobalBulkActions({ tasks, origin, filters })
   const filtered = hasActiveFilters(filters)
@@ -86,13 +90,20 @@ function useWorkspaceFinishedSource(): FinishedSource {
     [remote.extraSearchHits],
   )
   const load = workspaceLoad(data)
-  const unexplained = moreMatches.length === 0 && (filtered || unread.length === 0)
+  const unexplained = moreMatches.length === 0 && (filtered || unreadProjects.length === 0)
 
   return {
     fixed: WORKSPACE_LIST,
     load,
     now,
     rows,
+    unread: {
+      scope: 'global',
+      all: allUnread,
+      shown: shownUnread,
+      unreadable: unreadable ?? NO_PROJECTS,
+      incomplete: remote.hostStatusEntries.some((host) => host.kind !== 'stale'),
+    },
     view,
     setView: data.setView,
     scope: {
@@ -102,7 +113,7 @@ function useWorkspaceFinishedSource(): FinishedSource {
     newTaskTo: newTaskProject === null ? null : scopeTo(newTaskProject ?? 'default', '/new'),
     tabCounts,
     count: {
-      text: `${rows.length} of ${tasks.length}${truncated.length > 0 ? ' loaded' : ''}`,
+      text: `${visible.length} of ${tasks.length}${truncated.length > 0 ? ' loaded' : ''}`,
       quiet: !filtered && truncated.length === 0,
     },
     search: { text: data.queryDraft, set: setQueryDraft },
@@ -114,11 +125,8 @@ function useWorkspaceFinishedSource(): FinishedSource {
       known: originsKnown,
     },
     bulk: {
-      unread: bulk.unread,
       finished: bulk.finished,
       archivePending: bulk.archivePending,
-      markReadPending: bulk.markReadPending,
-      onMarkAllRead: bulk.onMarkAllRead,
       onArchiveFinished: bulk.onArchiveFinished,
     },
     folds: useTaskListFolds('global', view, revealedBySearch(filters.query)),
@@ -133,7 +141,7 @@ function useWorkspaceFinishedSource(): FinishedSource {
     empty: unexplained ? workspaceEmpty(view, filtered, remote.hostStatusEntries) : undefined,
     footer: filtered
       ? undefined
-      : `Showing ${rows.length} ${rows.length === 1 ? 'task' : 'tasks'} across registered projects.`,
+      : `Showing ${visible.length} ${visible.length === 1 ? 'task' : 'tasks'} across registered projects.`,
     facets: {
       open: data.filterDetailsOpen,
       toggle: (
@@ -149,7 +157,7 @@ function useWorkspaceFinishedSource(): FinishedSource {
     notices: (
       <>
         <BulkActionErrorAlert message={bulk.bulkError} onDismiss={bulk.dismissBulkError} />
-        <WorkspaceUnreadNotice unread={unread} onRetry={() => retryWorkspace(data)} />
+        <WorkspaceUnreadNotice unread={unreadProjects} onRetry={() => retryWorkspace(data)} />
         <HostIndexStatusStrip
           entries={remote.hostStatusEntries}
           excludedBulkHosts={bulk.excludedBulkHosts}
@@ -212,22 +220,31 @@ function useWorkspaceRows(
       }),
     [runners.data, today, metrics.tokens, metrics.cost],
   )
-  const rows = React.useMemo(() => visible.map(toRow), [visible, toRow])
+  const listed = React.useMemo(() => visible.filter((task) => resultPlace(task.run) !== 'unread'), [visible])
+  const rows = React.useMemo(() => listed.map(toRow), [listed, toRow])
+  const allUnread = React.useMemo(
+    () => unreadResults(tasks.filter((task) => resultPlace(task.run) === 'unread').map(toRow)),
+    [tasks, toRow],
+  )
+  const shownUnread = React.useMemo(() => {
+    const runs = new Set(visible.map((task) => task.run))
+    return allUnread.filter((row) => runs.has(row.run as GlobalTask['run']))
+  }, [allUnread, visible])
   const sections = React.useMemo<FinishedSource['sections']>(
     () =>
       groupBy === 'none'
         ? undefined
         : {
             by: groupBy,
-            items: groupGlobalTasks(visible, groupBy).map((group) => ({
+            items: groupGlobalTasks(listed, groupBy).map((group) => ({
               key: group.key,
               heading: <SectionHeading group={group} by={groupBy} />,
               rows: group.tasks.map(toRow),
             })),
           },
-    [groupBy, visible, toRow],
+    [groupBy, listed, toRow],
   )
-  return { tasks, visible, rows, sections }
+  return { tasks, visible, rows, allUnread, shownUnread, sections }
 }
 
 function useWorkspaceCounts(

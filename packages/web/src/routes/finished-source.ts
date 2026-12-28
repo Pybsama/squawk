@@ -10,6 +10,7 @@ import type { ListView } from '@/lib/task-groups'
 import type { TaskRowModel } from '@/lib/task-model'
 import type { TaskOrigin } from '@/lib/task-origin'
 import type { useTaskListFolds } from '@/lib/use-task-list-folds'
+import type { UnreadSource } from './hangar/unread-results'
 
 /**
  * What a Finished page shows, whoever owns the tasks (hearsay-tools/squawk#5873). A project and
@@ -22,7 +23,7 @@ export interface FinishedSource {
   fixed: FinishedFixed
   load: FinishedLoad
   now: number
-  /** The rows of `view` that match the search and the filters, in any order. */
+  /** The rows of `view` that match the search and the filters, in any order, without the unread results. */
   rows: readonly TaskRowModel[]
   view: ListView
   setView: (view: ListView) => void
@@ -43,11 +44,8 @@ export interface FinishedSource {
     known: boolean
   }
   bulk: {
-    unread: number
     finished: number
     archivePending: boolean
-    markReadPending: boolean
-    onMarkAllRead: () => void
     onArchiveFinished: () => void
   }
   folds: ReturnType<typeof useTaskListFolds>
@@ -61,6 +59,8 @@ export interface FinishedSource {
     repoBase?: string | undefined
     requests: readonly ReferenceStatusRequest[]
   }
+  /** The unread results. They stand over the list, but not in the archive. */
+  unread: UnreadSource
   /** What to say when no row matches; absent when another part of the page already explains it. */
   empty?: FinishedEmpty | undefined
   /** The line under a short list. */
@@ -105,7 +105,7 @@ interface FinishedColumns {
 }
 
 /** What a row can do. Keep each callback stable: rows are memoised on their props. */
-interface TaskRowActions {
+export interface TaskRowActions {
   /** The row's button and the phone card's swipe. Resolving `false` snaps the card back. */
   archive?: ((row: TaskRowModel) => Promise<unknown>) | undefined
   togglePin?: ((row: TaskRowModel, pinned: boolean) => void) | undefined
