@@ -16,9 +16,9 @@ import { summaryOf } from '@/test/run-summary-fixture'
 
 import { canStartTask, useGithubTasks, useItemTask } from './use-github-row-tasks'
 
-const REPO = 'acme/shop'
-const ISSUE: NewTaskItem = { kind: 'issue', number: 7, title: 'Header jumps', url: `https://github.com/${REPO}/issues/7` }
-const PR: NewTaskItem = { ...ISSUE, kind: githubItemSchema.shape.kind.enum.pr, url: `https://github.com/${REPO}/pull/7` }
+const REPO = 'https://github.com/acme/shop'
+const ISSUE: NewTaskItem = { kind: 'issue', number: 7, title: 'Header jumps', url: `${REPO}/issues/7` }
+const PR: NewTaskItem = { ...ISSUE, kind: githubItemSchema.shape.kind.enum.pr, url: `${REPO}/pull/7` }
 const LIST = ['default', 'runs', 'list']
 
 const run = (id: string, over: Partial<RunRecord> = {}): RunRecord => ({
@@ -26,7 +26,7 @@ const run = (id: string, over: Partial<RunRecord> = {}): RunRecord => ({
   tokensUsed: 0, archived: false, steps: [], ...over,
 })
 const ofIssue = (id: string, over: Partial<RunRecord> = {}) => run(id, { issueNumber: 7, ...over })
-const shown = (record: RunRecord, finished: boolean) => ({ runId: record.id, status: runStatusPresentation(record), finished })
+const shown = (record: RunRecord, finished: boolean) => ({ runId: record.id, status: runStatusPresentation(record), finished, readFailed: false })
 const queued = { runId: 'new', status: null, finished: false }
 
 let client: QueryClient
@@ -51,14 +51,14 @@ const started = (item: NewTaskItem, listed: boolean) => act(() => updateNewTaskC
 const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>
 const show = (item: NewTaskItem, except?: string) => renderHook(() => useItemTask(item, useGithubTasks(REPO, except)), { wrapper }).result
 
-it('is the newest live task of an issue, and can start the next one when it is over', async () => {
+it('prefers an unfinished task even when a newer issue task finished', async () => {
   const old = ofIssue('old')
   const done = ofIssue('done', { status: RUN_STATUS.done, createdAt: new Date(Date.UTC(2026, 9, 2)).toISOString() })
   await list(old, done, ofIssue('archived', { archived: true, createdAt: new Date(Date.UTC(2026, 9, 3)).toISOString() }))
   const task = show(ISSUE)
-  expect(task.current).toEqual(shown(done, true))
-  await list(old)
   expect(task.current).toEqual(shown(old, false))
+  await list(done)
+  expect(task.current).toEqual(shown(done, true))
 })
 
 it('does not count the task whose page shows the issue', async () => {
@@ -70,10 +70,68 @@ it('does not count the task whose page shows the issue', async () => {
 it('is unknown for an issue until the list of tasks is read', async () => {
   const task = show(ISSUE)
   expect(task.current).toBe('unknown')
+  expect(show(PR).current).toBe('unknown')
   expect(canStartTask(task.current)).toBe(false)
   await list()
   expect(task.current).toBeNull()
   expect(show(PR).current).toBeNull()
+})
+
+it.each([403, 503])('a summary patch after a %s cannot reopen starts before a full read succeeds', async code => {
+  vi.useFakeTimers()
+  // Observe each state without a second mount starting another request of its own.
+  client.setQueryDefaults(LIST, { refetchOnMount: false })
+  const done = ofIssue('done', { status: RUN_STATUS.done })
+  const success = () => jsonResponse([summaryOf(done)])
+  const failure = () => jsonResponse({ error: 'down' }, code)
+  let respond: () => Response | Promise<Response> = success
+  routes.prepend({ path: /\/run-summaries(\?|$)/, respond: () => respond() })
+  const reader = () => renderHook(() => {
+    const tasks = useGithubTasks(REPO)
+    return { task: useItemTask(ISSUE, tasks), empty: useItemTask(PR, tasks), retry: tasks.retry, retrying: tasks.retrying }
+  }, { wrapper })
+  const { result } = reader()
+  const check = (state: 'unknown' | 'read' | 'failed', busy = false) => {
+    const other = reader()
+    const failed = state === 'failed'
+    for (const { current } of [result, other.result]) {
+      expect(current.task).toEqual(state === 'unknown' ? 'unknown' : { ...shown(done, true), readFailed: failed })
+      expect(current.empty).toBe(state === 'read' ? null : 'unknown')
+      expect(canStartTask(current.task)).toBe(state === 'read')
+      expect(!!current.retry).toBe(failed)
+      expect(current.retrying).toBe(busy)
+    }
+    other.unmount()
+  }
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms))
+  check('unknown', true)
+  await advance(10)
+  check('read')
+  respond = failure
+  void client.invalidateQueries({ queryKey: LIST })
+  await advance(1_500)
+  check('failed')
+  const patch = () => client.setQueryData(LIST, [summaryOf(done), summaryOf(run('other'))])
+  patch()
+  await advance(10)
+  check('failed')
+  // The transient error still recovers automatically. A refusal needs a click.
+  let finish!: (response: Response) => void
+  respond = () => new Promise(resolve => { finish = resolve })
+  if (code === 403) result.current.retry!()
+  await advance(code === 403 ? 10 : 5_000)
+  check('failed', true)
+  patch()
+  await advance(10)
+  check('failed', true)
+  respond = failure
+  finish(failure())
+  await advance(1_500)
+  check('failed')
+  respond = success
+  result.current.retry!()
+  await advance(10)
+  check('read')
 })
 
 it('reads a list that failed again by itself, but not one that the server refused', async () => {
@@ -146,4 +204,35 @@ it('is not the task that started from another item', async () => {
   await list()
   started(PR, false)
   expect(show(ISSUE).current).toBeNull()
+})
+
+it('opens the newest unfinished PR task even after an earlier start in this window', async () => {
+  started(PR, true)
+  const older = run('new', { prNumber: 7 })
+  const latest = run('another', { pullRequestUrl: PR.url, createdAt: new Date(Date.UTC(2026, 9, 2)).toISOString() })
+  const finished = run('done', { prNumber: 7, createdAt: new Date(Date.UTC(2026, 9, 3)).toISOString(), status: RUN_STATUS.done })
+  await list(older, latest, finished)
+  const task = show(PR)
+  expect(task.current).toEqual(shown(latest, false))
+  await list(finished, older)
+  expect(task.current).toEqual(shown(older, false))
+  await list(finished)
+  expect(task.current).toEqual(shown(finished, true))
+})
+
+it('ignores a foreign PR, an archived task and an owned worker', async () => {
+  await list(run('foreign', { pullRequestUrl: 'https://github.com/acme/other/pull/7' }),
+    run('old', { prNumber: 7, archived: true }), run('child', { prNumber: 7, delegation: { role: 'worker', parentRunId: 'old' } as RunRecord['delegation'] }))
+  expect(show(PR).current).toBeNull()
+})
+
+it.each([
+  [RUN_STATUS.queued, false], [RUN_STATUS.running, false], [RUN_STATUS.waiting, false], [RUN_STATUS.review, false],
+  [RUN_STATUS.done, true], [RUN_STATUS.failed, true], [RUN_STATUS.cancelled, true],
+] as const)('shows the task list state for an issue with a %s task', async (status, finished) => {
+  const record = ofIssue('one', { status })
+  await list(record)
+  const task = show(ISSUE).current
+  expect(task).toEqual(shown(record, finished))
+  expect(canStartTask(task)).toBe(finished)
 })

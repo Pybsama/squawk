@@ -1,22 +1,20 @@
+import type { GithubFilter } from './github-filter-names'
 import { GithubSync } from '@/components/github-sync'
 import { githubSync } from '@/api/github-sync'
 import './github-layout.css'
-import { useQueryClient } from '@tanstack/react-query'
 import { LoaderCircleIcon } from 'lucide-react'
-import { Virtualizer, type VirtualizerHandle } from 'virtua'
+import { Virtualizer } from 'virtua'
 import { CheckIcon, ChevronDownIcon, SearchIcon, TriangleAlertIcon, XIcon } from '@/components/design-icons'
-import { useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { useParams } from 'react-router'
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { pageEntryKey, useNewTaskPanelItem } from '@/lib/new-task-panel'
+import { useLocation, useParams } from 'react-router'
 import { queryScope } from '@open-mercato/cezar-api-client/utils/project-scope'
-import { Navigate } from '@/lib/project-router'
 
-import { putUiState } from '@/api/client'
-import { queryKeys, useGithubPages, useReferenceProjectId, useUiState } from '@/api/queries'
+import { useGithubPages, useProjectRepoBase, useReferenceProjectId } from '@/api/queries'
 import type {
   GithubData,
   GithubItem,
   GithubSearchData,
-  UiState,
 } from '@open-mercato/cezar-api-client'
 import { CenteredState } from '@/components/centered-state'
 import { GithubIcon } from '@/components/icons'
@@ -27,32 +25,32 @@ import { TabLink } from '@/components/tab-link'
 import { Button } from '@/components/ui/button'
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { toast } from '@/components/ui/toaster'
 import { cn } from '@/lib/utils'
 
 import { IssueLinkedTasks } from './issue-linked-tasks'
 import { allLabels, labelDotStyle } from './github-filter'
 import { GithubFilterPills } from './github-filter-list'
 import { GithubLoading, GithubPageState } from './github-loading'
-import { githubHeaderProps, GithubNothingSelected, GithubPageActions } from './github-masthead'
+import { githubHeaderProps, GithubNothingSelected, GithubPageActions, GithubListLinks } from './github-masthead'
 import { GithubRow } from './github-row'
 import { referenceColumnWidth, rowReferenceStatus } from './github-row-model'
 import { TablePage, pageShellDensity } from '@/components/page-shell'
 import { StationPageContext } from '@/components/shell-contexts'
 import { useGithubListPaging, type GithubListPaging, type GithubPagesQuery } from './github-paging'
 import {
-  ACTIVE_FILTER_LABEL, githubFilterPath, GITHUB_PAGE_SIZE, rowIdOf, type GithubFilter,
+  countTitle, formatCount, githubTaskRepo, type GithubTaskRepo, githubFilterPath, GITHUB_PAGE_SIZE, openCount, rowIdOf, type FilterCount,
 } from './github-sidebar-model'
 import { useGithubFilterModel } from './use-github-filter-model'
 import { useIsDesktop } from '@/lib/use-desktop'
 import { GithubItemBar, useGithubItemBarSlot } from './github-item-bar'
-import { ItemStartAction, StartTaskButton, useStartTask } from './item-start-action'
+import { ItemStartAction, StartTaskButton, TaskReadNotice, useStartTask } from './item-start-action'
 import { useGithubBadges, type GithubBadges } from './use-github-badges'
 import { canStartTask, useGithubTasks, useItemTask, type GithubTasks } from './use-github-row-tasks'
 import {
   useGithubFilterParam, useGithubListFilters, useGithubSidebarFilter,
   type GithubFilterGate, type GithubListFilters, type GithubSidebarFilter,
 } from './use-github-filters'
+import { useGithubRowKeys } from './use-github-row-keys'
 import { useGithubRefresh } from './use-github-refresh'
 import { useGithubCrossStateSearch, type GithubCrossStateSearch } from './use-github-search'
 import { useExactGithubItem, useGithubSelection, type ExactGithubItem } from './use-github-selection'
@@ -64,10 +62,8 @@ export { groupCommitRuns, type GroupedRow, type ThreadRow } from '@/components/g
  * `/github` — the forge tab: issues/PRs lists, a detail page with markdown body + label chips +
  * checks badge, drag-to-composer, Start task — with every surface a URL: `/github` (issues), `/github/prs`, `/github/issues/:n`, `/github/prs/:n`.
  *
- * The list is one full-width column inside `TablePage`, like Skills
- * (hearsay-tools/squawk#4417): a row opens a compact summary in place, and the full detail and
- * the PR diff are pages of their own with a Back link to the same list. PR rows also carry a
- * compact checks glyph (#400) — the same tones as the detail's `ChecksBadge`, just the symbol.
+ * The list and the preview use one paged read. The preview has no search or paging of its own.
+ * It shows the first ten rows of All open in server order and hydrates checks for just those rows.
  *
  * Data loads a page at a time (hearsay-tools/cezarion#1183): `GITHUB_PAGE_SIZE` rows per side,
  * each side on its own cursor, with the server's exact open totals in the tab labels. The list
@@ -83,75 +79,76 @@ export { groupCommitRuns, type GroupedRow, type ThreadRow } from '@/components/g
 
 export type GithubView = 'issues' | 'prs'
 
-/**
- * The GitHub tab itself, and — under `index` — the bare `/github` entry point.
- *
- * **`index` (#417)** restores the last-selected sub-tab instead of always defaulting to Issues.
- * Only the bare path redirects — `/github/prs` and the `:n` deep links always
- * render exactly what their URL says, memory or not, so a pasted link never surprises.
- *
- * A one-way check, not a live sync: it reads `ui-state.json` once per mount and either renders
- * Issues or hands off to `/github/prs`. It never redirects back to Issues from `/github/prs` —
- * that URL is authoritative on its own.
- *
- * It is an `index` FLAG on this component rather than a wrapper component of its own, and that
- * matters: React reconciles by element TYPE at a position, so a `/github` route rendering some
- * other component unmounts `GithubRoute` on the hop to `/github/issues/:n` and takes its state
- * with it — including the search text, which is the only thing that can resolve a cross-state
- * hit (#730). See the `index` early return below.
- */
-export function GithubRoute({
-  view,
-  changes = false,
-  index = false,
-}: {
+/** Lists and details share this route type so cross-state search survives the detail hop. */
+export function GithubRoute({ view, changes = false }: { view: GithubView; changes?: boolean }) {
+  const page = useRef<HTMLDivElement>(null)
+  const [wide, setWide] = useState(false)
+  // Match the CSS container, not the window. Only mount the controls and rows on screen.
+  useLayoutEffect(() => {
+    const host = page.current!
+    setWide(host.getBoundingClientRect().width >= 1100)
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setWide(entry.contentRect.width >= 1100)
+    })
+    observer.observe(host)
+    return () => observer.disconnect()
+  }, [])
+  const { n } = useParams()
+  const location = useLocation()
+  const panel = useNewTaskPanelItem()
+  const issuesPage = view === 'issues' && n === undefined
+  // Only the entry that opened the panel follows its item. A subsequent tab click wins.
+  const fromPreview = issuesPage && !wide && panel?.kind === 'pr' && pageEntryKey(location) !== location.key
+  return (
+    <div ref={page} data-slot="gh-page" className="min-h-full w-full min-w-0">
+      <GithubPage view={fromPreview ? 'prs' : view} changes={changes} preview={issuesPage && wide} fromPreview={fromPreview} />
+    </div>
+  )
+}
+
+function previewPrs(preview: boolean, gh: GithubData | undefined) {
+  return preview && gh?.available ? gh.prs.slice(0, 10) : []
+}
+
+function GithubPage({ view, changes, preview, fromPreview }: {
   view: GithubView
-  changes?: boolean
-  /** This is the bare `/github` index (#417): restore the remembered sub-tab before rendering. */
-  index?: boolean
+  changes: boolean
+  preview: boolean
+  fromPreview: boolean
 }) {
   const { n } = useParams()
   const stationContext = useContext(StationPageContext)
-  const filterParam = useGithubFilterParam(view)
+  const filterParam = useGithubFilterParam(view, fromPreview)
   const { rawFilterParam, activeFilter, narrows } = filterParam
-  const listInUrl = rawFilterParam !== null || narrows !== ''
   const isDesktop = useIsDesktop()
   // Paged (hearsay-tools/cezarion#1183): `list` is the infinite query, `gh` every loaded page.
   const { pages: list, data: gh } = useGithubPages(GITHUB_PAGE_SIZE)
-  const saveGithubView = useSaveGithubView()
-  const uiState = useUiState()
-  const restorePrs = restoresPrs({ index, isDesktop, listInUrl, rememberedView: uiState.data?.githubView })
-  // The one row whose summary is open, by URL; a list opens one row at a time, like Skills.
-  const [expandedUrl, setExpandedUrl] = useState<string | null>(null)
+  // Remember the row across the detail hop, not a scroll offset that depends on the page width.
+  const [origin, setOrigin] = useState<{ item: GithubItem; path: string } | null>(null)
   // The list state, each hook reading what the ones above it derived. Every one of them must sit
   // ABOVE the early returns, so the open set is derived from the payload rather than from the
   // post-filter rows, and each request and effect keeps its place.
   const filters = useGithubListFilters(filterParam)
-  const sidebar = useGithubSidebarFilter(view, gh, filterParam)
+  // The shell already reads the project host, even when both open lists are empty.
+  const base = useProjectRepoBase(undefined, { enabled: false })
+  const currentRepo = gh?.repo
+  const repo = useMemo(() => githubTaskRepo(base, currentRepo), [base, currentRepo])
+  const sidebar = useGithubSidebarFilter(view, gh, filterParam, repo)
   const search = useGithubCrossStateSearch(view, gh, filters, sidebar)
   const selection = useGithubSelection(view, n, search.forgeSearch, sidebar)
   const exact = useExactGithubItem(view, gh, selection.selectedNumber, sidebar, selection.remoteDetail)
-  const badges = useGithubBadges(view, list, gh, selection.selectedNumber, search.searchHits, sidebar.openItems)
+  const recent = previewPrs(preview, gh)
+  const extraPrs = view === 'prs' ? [...search.searchHits, ...sidebar.openItems] : recent
+  const badges = useGithubBadges(view, list, gh, selection.selectedNumber, extraPrs)
   const refresh = useGithubRefresh()
   const paging = useGithubListPaging(view, list, gh, sidebar.backedQuery, filters.narrowing)
-  const tasks = useGithubTasks(gh?.available ? gh.repo : undefined)
-
-  // The bare `/github` restores the remembered sub-tab (#417). It lives HERE rather than in a
-  // wrapper component so `/github` and `/github/issues/:n` render the same element type: React
-  // reconciles by type, so a wrapper made the hop between them a full remount, resetting `query`
-  // to '' — and with the query gone, `searchHits` is empty and the cross-state item the user just
-  // clicked resolves to "not among the open issues". `/github/prs` and `/github/prs/:n` never had
-  // the bug precisely because they already shared one element type. Below the hooks, like every
-  // other early return in this component.
-  if (restorePrs) {
-    return <Navigate to="/github/prs" replace />
-  }
+  const tasks = useGithubTasks(repo)
 
   if (!gh) {
     if (list.isError) {
       return (
         <GithubPageState
-          titleScope={ACTIVE_FILTER_LABEL[activeFilter]}
           icon={<TriangleAlertIcon size={16} />}
           tone="danger"
           title="Could not load GitHub"
@@ -165,7 +162,7 @@ export function GithubRoute({
   const onRefresh = () => refresh.mutate(exact.exactTargetRef.current)
 
   if (!gh.available) {
-    return <GithubUnavailable titleScope={ACTIVE_FILTER_LABEL[activeFilter]} reason={gh.reason} refreshing={refresh.isPending} onRetry={onRefresh} />
+    return <GithubUnavailable reason={gh.reason} refreshing={refresh.isPending} onRetry={onRefresh} />
   }
 
   const { labelColors, labelOptions } = githubLabels(gh, search.searchPayload, sidebar.openItems, sidebar.fullList)
@@ -176,17 +173,14 @@ export function GithubRoute({
     remoteDetail: selection.remoteDetail,
     exactDetail: exact.exactDetail,
   })
-  const expanded = n === undefined
-    ? [...search.items, ...search.searchHits].find((item) => item.url === expandedUrl) ?? null
-    : null
   const { linkFilter, listPath } = githubListLinks(view, rawFilterParam, activeFilter, narrows)
   const rows: GithubRowContext = {
     view,
     filter: linkFilter,
     narrows,
     colors: labelColors,
-    expandedUrl: expanded?.url ?? null,
-    onToggle: (item) => setExpandedUrl((current) => (current === item.url ? null : item.url)),
+    returnUrl: origin?.path === listPath ? origin.item.url : null,
+    onOpen: (item) => setOrigin({ item, path: listPath }),
     checksMap: badges.checksMap,
     commentsOf: badges.commentsOf,
     tasks,
@@ -196,7 +190,6 @@ export function GithubRoute({
 
   const sync = visibleGithubSync(list, search, sidebar, badges, exact)
   const header = githubHeaderProps(stationContext, {
-    activeFilter,
     isDesktop,
     gh: { ...gh, sync },
     actions: { refreshing: refresh.isPending, onRefresh },
@@ -215,14 +208,15 @@ export function GithubRoute({
         {/* List, search and badge reads answer after the detail paints: only a failure may
             mount above Back (hearsay-tools/squawk#5607). The list masthead shows freshness. */}
         <GithubSync failuresOnly sync={sync} retry={onRefresh} pending={refresh.isPending} />
+        <TaskReadNotice tasks={tasks} />
         <GithubDetailPane
           view={view}
           selected={selected}
           selectedNumber={selection.selectedNumber}
           exact={exact}
-          repo={gh.repo}
+          repo={repo}
           rows={rows}
-          listPath={listPath}
+          listPath={origin && origin.item.url === selected?.url ? origin.path : listPath}
           changes={changes}
           // The detail keeps only a quiet icon Refresh on its Back line at every width: list-level
           // actions stay on the list, so Start task is the one strong action.
@@ -232,68 +226,49 @@ export function GithubRoute({
     )
   }
 
-  const density = pageShellDensity(search.items.length + search.searchHits.length)
-
+  const density = pageShellDensity(search.items.length + search.searchHits.length + recent.length)
   return (
     <TablePage
       route="github"
       density={density}
       headerSpacing="compact"
       className="pb-[calc(90px+env(safe-area-inset-bottom))] md:pb-4"
-      bodyClassName="gap-2.5"
       header={header}
     >
-      <header data-slot="gh-header" className="flex shrink-0 flex-col gap-3 bg-background md:gap-4">
-        <GithubSync failuresOnly sync={sync} retry={onRefresh} pending={refresh.isPending} />
-        <GithubTabs view={view} gh={gh} onSaveView={saveGithubView} />
-        <GithubFilterPicker view={view} activeFilter={activeFilter} narrows={narrows} />
-        <GithubFilterToolbar view={view} filters={filters} labelOptions={labelOptions} labelColors={labelColors} />
-      </header>
-      <GithubListPane
-        view={view}
-        rows={rows}
-        verdict={verdict}
-        search={search}
-        sidebar={sidebar}
-        list={list}
-        paging={paging}
-      />
+      <GithubColumns returnUrl={rows.returnUrl} search={search} recent={recent} paging={paging} preview={preview}>
+        <div className="flex min-w-0 flex-col gap-2.5">
+          <header data-slot="gh-header" className="flex shrink-0 flex-col gap-3 bg-background">
+            <GithubSync failuresOnly sync={sync} retry={onRefresh} pending={refresh.isPending} />
+            <TaskReadNotice tasks={tasks} />
+            {preview ? null : <GithubTabs view={view} gh={gh} />}
+            <GithubFilterPicker repo={repo} view={view} activeFilter={activeFilter} narrows={narrows} />
+            <GithubFilterToolbar view={view} filters={filters} labelOptions={labelOptions} labelColors={labelColors} />
+          </header>
+          <GithubListPane view={view} rows={rows} verdict={verdict} search={search} sidebar={sidebar} list={list} paging={paging} />
+          {view === 'prs' ? <GithubListLinks /> : null}
+          {search.items.length || search.searchHits.length || recent.length ? (
+            <p className="hidden text-xs text-muted-foreground md:block">J / K next or previous row · Enter open</p>
+          ) : null}
+        </div>
+        {preview ? <GithubPreview rows={rows} items={recent} total={openCount(gh, 'prs')} /> : null}
+      </GithubColumns>
     </TablePage>
   )
 }
 
-/** Whether the bare `/github` hands off to the remembered Pull requests tab: desktop only (#417).
- *  A phone opens it on the All open issues, with the filters as pills above them
- *  (hearsay-tools/squawk#5169). A `?filter=` (even `all`) or a list narrow
- *  (hearsay-tools/squawk#4390) renders exactly what the URL says instead. */
-function restoresPrs({ index, isDesktop, listInUrl, rememberedView }: {
-  index: boolean
-  isDesktop: boolean
-  listInUrl: boolean
-  rememberedView: UiState['githubView']
-}): boolean {
-  return index && isDesktop && !listInUrl && rememberedView === 'prs'
-}
-
-/** Persist the tab choice (#417), mirroring the appearance provider's read-then-write
- *  pattern. The cache is patched BEFORE the PUT resolves — not just for optimism, but so
- *  `GithubIndexRoute`'s check (which reads the same cache) sees the new choice immediately
- *  if the click just navigated `/github/prs` → `/github`: without the eager patch it would
- *  still read the stale "prs" and bounce the Issues tab straight back. */
-function useSaveGithubView() {
-  const queryClient = useQueryClient()
-  const saveGithubView = (next: GithubView) => {
-    queryClient.setQueryData<UiState>(queryKeys.uiState, (prev) => ({ ...prev, githubView: next }))
-    putUiState({ githubView: next })
-      .then((merged) => queryClient.setQueryData(queryKeys.uiState, merged))
-      .catch((error: unknown) => {
-        toast(error instanceof Error ? error.message : String(error), { tone: 'danger' })
-        // The write failed — fall back to the server's truth rather than keep the tab
-        // claiming a persistence it never got.
-        void queryClient.invalidateQueries({ queryKey: queryKeys.uiState })
-      })
+function GithubPreview({ rows, items, total }: { rows: GithubRowContext; items: GithubItem[]; total: FilterCount }) {
+  const context: GithubRowContext = {
+    ...rows, view: 'prs', preview: true, filter: null, narrows: '', referenceWidth: referenceColumnWidth(items),
+    commentsOf: () => undefined,
   }
-  return saveGithubView
+  return (
+    <section data-slot="gh-preview" aria-label="Pull requests" className="min-w-0">
+      <h2 className="text-base font-semibold">Pull requests <span title={countTitle('all-prs', total)} className="font-normal text-muted-foreground">· {formatCount(total)}</span></h2>
+      <p className="mb-3 text-[13px] text-muted-foreground">The newest open ones.</p>
+      {items.length ? <GithubStaticRows items={items} rows={context} /> : <p className="text-sm text-muted-foreground">No open pull requests.</p>}
+      <GithubListLinks preview />
+    </section>
+  )
 }
 
 /** The label chips' colors and the label narrow's options. A closed item often wears labels no
@@ -402,15 +377,13 @@ function githubListVerdict(
 
 /** The forge cannot be reached from here: the honest explainer with the server's own reason,
  *  never an error. */
-function GithubUnavailable({ titleScope, reason, refreshing, onRetry }: {
-  titleScope: string
+function GithubUnavailable({ reason, refreshing, onRetry }: {
   reason: string | undefined
   refreshing: boolean
   onRetry: () => void
 }) {
   return (
     <GithubPageState
-      titleScope={titleScope}
       icon={<GithubIcon />}
       tone="neutral"
       title="GitHub is unavailable here"
@@ -435,29 +408,27 @@ function GithubUnavailable({ titleScope, reason, refreshing, onRetry }: {
   )
 }
 
-/** The Issues / Pull requests tabs with their open totals, at every width. On a phone each tab is
+/** The one-column tabs with their open totals. On a phone each tab is
  *  a 44px tap target. */
-function GithubTabs({ view, gh, onSaveView }: {
+function GithubTabs({ view, gh }: {
   view: GithubView
   gh: GithubData
-  onSaveView: (next: GithubView) => void
 }) {
   return (
     <div data-slot="gh-tabs" className="flex min-h-tap flex-wrap items-center gap-3">
-      <TabLink to="/github" active={view === 'issues'} onClick={() => onSaveView('issues')} className="max-md:h-tap">
-        Issues · {gh.issuesTotal ?? gh.issues.length}
+      <TabLink to="/github" active={view === 'issues'} className="max-md:h-tap">
+        Issues · {formatCount(openCount(gh, 'issues'))}
       </TabLink>
-      <TabLink to="/github/prs" active={view === 'prs'} onClick={() => onSaveView('prs')} className="max-md:h-tap">
-        Pull requests · {gh.prsTotal ?? gh.prs.length}
+      <TabLink to="/github/prs" active={view === 'prs'} className="max-md:h-tap">
+        Pull requests · {formatCount(openCount(gh, 'prs'))}
       </TabLink>
     </div>
   )
 }
 
-/** The filter pills for the open view (hearsay-tools/squawk#5169), on a page too narrow for the
- *  filter list (`SectionPage`). */
-function GithubFilterPicker({ view, activeFilter, narrows }: { view: GithubView; activeFilter: GithubFilter; narrows: string }) {
-  const model = useGithubFilterModel(queryScope())
+/** The active view’s chips at every width. */
+function GithubFilterPicker({ view, activeFilter, narrows, repo }: { view: GithubView; activeFilter: GithubFilter; narrows: string; repo: GithubTaskRepo }) {
+  const model = useGithubFilterModel(queryScope(), repo)
   return <GithubFilterPills model={model} view={view} activeId={rowIdOf(view, activeFilter)} narrows={narrows} />
 }
 
@@ -517,9 +488,10 @@ type GithubRowContext = {
   /** The list's narrows (`githubListNarrows`), carried with `filter`. */
   narrows: string
   colors: Record<string, string>
-  /** The row whose summary is open. */
-  expandedUrl: string | null
-  onToggle: (item: GithubItem) => void
+  preview?: boolean
+  /** The row to bring into view on return. */
+  returnUrl: string | null
+  onOpen: (item: GithubItem) => void
   checksMap: GithubBadges['checksMap']
   commentsOf: GithubBadges['commentsOf']
   tasks: GithubTasks
@@ -543,14 +515,34 @@ function renderGithubRow(item: GithubItem, rows: GithubRowContext, crossState = 
       filter={rows.filter}
       narrows={rows.narrows}
       colors={rows.colors}
-      expanded={rows.expandedUrl === item.url}
-      onToggle={() => rows.onToggle(item)}
+      returning={rows.returnUrl === item.url}
+      onOpen={() => rows.onOpen(item)}
       checks={resolvedChecks(item, rows.checksMap)}
       comments={rows.commentsOf(item)}
       status={rowReferenceStatus(item, crossState)}
       tasks={rows.tasks}
       referenceWidth={rows.referenceWidth}
+      preview={rows.preview === true}
     />
+  )
+}
+
+/** The open list knows its issues are open. Open PRs need review and conflict facts, and a
+ *  search hit of either kind can be closed or merged. Share one subscription across the lists. */
+function GithubColumns({ returnUrl, search, recent, paging, preview, children }: {
+  returnUrl: string | null
+  search: GithubCrossStateSearch; recent: GithubItem[]; paging: GithubListPaging; preview: boolean; children: ReactNode
+}) {
+  const keys = useGithubRowKeys(search, recent, paging, returnUrl)
+  const projectId = useReferenceProjectId()
+  const items = [...search.items.filter(item => item.kind === 'pr'), ...search.searchHits, ...recent]
+  const requests = projectId
+    ? items.map(item => ({ projectId, kind: item.kind === 'pr' ? 'PR' as const : 'Issue' as const, number: item.number }))
+    : []
+  return (
+    <ReferenceStatusProvider projectId={projectId} requests={requests} allLoadedPages>
+      <div {...keys} data-slot="gh-columns" data-split={preview || undefined}>{children}</div>
+    </ReferenceStatusProvider>
   )
 }
 
@@ -570,7 +562,7 @@ function GithubListPane({ view, rows, verdict, search, sidebar, list, paging }: 
     <section
       ref={paging.setListEl}
       data-slot="gh-list"
-      className="relative flex w-full min-w-0 flex-col rounded-lg border border-card-edge bg-card shadow-card p-3"
+      className="relative flex w-full min-w-0 flex-col border-t border-border"
     >
       {items.length === 0 ? (
         // Nothing in the OPEN list matched. Rather than the old flat "no match" — which was a
@@ -610,18 +602,17 @@ function GithubListRows({ items, rows, paging }: {
   paging: GithubListPaging
 }) {
   const { setRowsEl, scrollOwner, listEl, scrollOwnerRef, startMargin } = paging
-  const virtualizer = useRef<VirtualizerHandle>(null)
-  // Back from a detail page lands on the row it was opened from (the route kept that row open),
+  const { virtualizer } = paging
+  // Back from a detail page lands on the row it was opened from,
   // not the top of the list. Once per mount, after the virtualizer exists: the shell's own reset
   // to the top runs in a layout effect, before this.
   const revealed = useRef(false)
   useEffect(() => {
     if (revealed.current || !scrollOwner) return
     revealed.current = true
-    const index = items.findIndex((item) => item.url === rows.expandedUrl)
-    // Start, not center: an open summary taller than the view would push its row above it.
+    const index = items.findIndex((item) => item.url === rows.returnUrl)
     if (index >= 0) virtualizer.current?.scrollToIndex(index, { align: 'start' })
-  }, [scrollOwner, items, rows.expandedUrl])
+  }, [scrollOwner, items, rows.returnUrl, virtualizer])
   // The item wrapper carries what the old `ul > li` selectors did: a virtualizer puts
   // its own element around each child, so a sibling selector cannot reach the next row.
   const rendered = items.map((item, index) => (
@@ -653,6 +644,7 @@ function GithubLoadMore({ view, list, paging }: { view: GithubView; list: Github
     <div
       ref={paging.loadMoreRef}
       data-slot="gh-load-more"
+      tabIndex={-1}
       className="flex min-h-6 items-center justify-center gap-1.5 px-4 pb-3 text-xs text-muted-foreground"
     >
       {list.isFetchingNextPage ? (
@@ -684,7 +676,7 @@ function GithubLoadMore({ view, list, paging }: { view: GithubView; list: Github
             Load more
           </button>
         </>
-      ) : null}
+      ) : <span className="hidden in-focus:block">Load more</span>}
     </div>
   )
 }
@@ -704,36 +696,32 @@ function GithubSearchHits({ hits, searchPayload, rows }: {
   searchPayload: GithubSearchData | null
   rows: GithubRowContext
 }) {
-  // A hit sits outside the virtualized rows, so Back reveals its open row by element.
+  return (
+    <div data-slot="gh-search-hits">
+      <p className="px-4 pt-2 pb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+        Found on GitHub{searchPayload?.truncated ? ' (first matches)' : ''}
+      </p>
+      <GithubStaticRows items={hits} rows={rows} crossState />
+    </div>
+  )
+}
+
+function GithubStaticRows({ items, rows, crossState = false }: {
+  items: readonly GithubItem[]; rows: GithubRowContext; crossState?: boolean
+}) {
+  // A hit sits outside the virtualized rows, so Back reveals its row by element.
   const list = useRef<HTMLUListElement>(null)
   const revealed = useRef(false)
   useEffect(() => {
     if (revealed.current) return
     revealed.current = true
-    const open = list.current?.querySelector('[data-slot="gh-row"][aria-expanded="true"]')
+    const open = list.current?.querySelector('[data-slot="gh-row"][data-returning="true"]')
     open?.scrollIntoView({ block: 'start' })
   }, [])
-  // A hit can be closed or merged and the search payload does not say which, so the hits' number
-  // chips read the status batch the task lists' chips use.
-  const projectId = useReferenceProjectId()
-  const requests = projectId
-    ? hits.map((item) => ({ projectId, kind: item.kind === 'pr' ? 'PR' as const : 'Issue' as const, number: item.number }))
-    : []
   return (
-    <ReferenceStatusProvider projectId={projectId} requests={requests}>
-    <div data-slot="gh-search-hits">
-      <p className="px-4 pt-2 pb-1 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-        Found on GitHub{searchPayload?.truncated ? ' (first matches)' : ''}
-      </p>
-      <ul ref={list} className="flex flex-col gap-0.5 px-2 pb-2">
-        {hits.map((item) => (
-          <li key={item.url}>
-            {renderGithubRow(item, rows, true)}
-          </li>
-        ))}
-      </ul>
-    </div>
-    </ReferenceStatusProvider>
+    <ul ref={list} className="divide-y divide-border border-y border-border">
+      {items.map((item) => <li key={item.url}>{renderGithubRow(item, rows, crossState)}</li>)}
+    </ul>
   )
 }
 
@@ -743,7 +731,7 @@ function GithubDetailPane({ view, selected, selectedNumber, exact, repo, rows, l
   selected: GithubItem | null
   selectedNumber: number | null
   exact: ExactGithubItem
-  repo: string | undefined
+  repo: GithubTaskRepo
   rows: GithubRowContext
   listPath: string
   changes: boolean
@@ -797,7 +785,7 @@ function GithubDetailPane({ view, selected, selectedNumber, exact, repo, rows, l
 /** The selected item's thread, with its linked tasks. */
 function GithubSelectedDetail({ item, repo, rows, listPath, changes, pageActions }: {
   item: GithubItem
-  repo: string | undefined
+  repo: GithubTaskRepo
   rows: GithubRowContext
   listPath: string
   changes: boolean
@@ -809,7 +797,7 @@ function GithubSelectedDetail({ item, repo, rows, listPath, changes, pageActions
   // draws no Back line of its own, and its PR tabs replace one another in the history.
   const barSlot = useGithubItemBarSlot()
   // The bar has room for one button. Next to a finished task, the page has Start task.
-  const again = task !== null && canStartTask(task) ? <StartTaskButton item={item} task={task} place="header" /> : undefined
+  const again = task !== 'unknown' && task?.finished ? <StartTaskButton item={item} task={task} place="header" /> : undefined
   const headerAction = barSlot ? again : <ItemStartAction item={item} task={task} />
   return (
     <>

@@ -4,11 +4,14 @@ import { queryScope } from '@open-mercato/cezar-api-client/utils/project-scope'
 
 import { useGithubSearch, useProjectRuns } from '@/api/queries'
 import type { GithubData, GithubItem } from '@open-mercato/cezar-api-client'
+import { useNavigate } from '@/lib/project-router'
 import { useSearchParamsWriter, type SearchParamsUpdate } from '@/lib/use-search-params-writer'
 
+import { parseGithubFilter, type GithubFilter } from './github-filter-names'
 import type { GithubView } from './github'
 import {
-  appLoginReason, GITHUB_NARROW_KEYS, githubListNarrows, isSearchBackedFilter, issueNumbersWithTask, parseGithubFilter, rowsFromSearch, searchQueryFor, type GithubFilter,
+  appLoginReason, GITHUB_NARROW_KEYS, githubListNarrows, isSearchBackedFilter, issueNumbersWithTask, rowsFromSearch, searchQueryFor,
+  type GithubTaskRepo,
 } from './github-sidebar-model'
 
 /**
@@ -25,13 +28,18 @@ export type GithubFilterParam = ReturnType<typeof useGithubFilterParam>
 export type GithubListFilters = ReturnType<typeof useGithubListFilters>
 export type GithubSidebarFilter = ReturnType<typeof useGithubSidebarFilter>
 
-/** The sidebar list's state (#622) lives in the URL: `?filter=` names one of the view's filters.
- *  Absent = the legacy unfiltered list; present (even `all`) also means "this list, not the desktop's
- *  remembered-tab redirect". The list narrows (`q`, `label`,
- *  hearsay-tools/squawk#4390) live there too and mean the same. One writer serves every key, so
- *  writes made in one render compose. */
-export function useGithubFilterParam(view: GithubView) {
-  const [searchParams, writeSearchParams] = useSearchParamsWriter()
+/** The address names the view's filter, search text and labels. One writer serves every key,
+ *  so writes made in one render compose. */
+export function useGithubFilterParam(view: GithubView, fromPreview = false) {
+  const [address, write] = useSearchParamsWriter()
+  const navigate = useNavigate()
+  // The PR tab shown beside its draft does not inherit the issue list's narrows. Editing a
+  // filter here navigates to the full PR address, just like choosing a chip.
+  const searchParams = fromPreview ? new URLSearchParams() : address
+  const writeSearchParams = useCallback((update: SearchParamsUpdate) => {
+    if (!fromPreview) return write(update)
+    void navigate(`/github/prs?${update(new URLSearchParams())}`, { replace: true })
+  }, [fromPreview, navigate, write])
   const rawFilterParam = searchParams.get('filter')
   const filter: GithubFilter | null = parseGithubFilter(view, rawFilterParam)
   const activeFilter: GithubFilter = filter ?? 'all'
@@ -46,15 +54,14 @@ export function useGithubFilterParam(view: GithubView) {
     const params = new URLSearchParams(narrows)
     return { query: params.get('q') ?? '', labels: params.getAll('label') }
   }, [narrows])
-  // A list the URL names stays named: removing its last narrow leaves `?filter=all`, never the
-  // bare `/github`, which on desktop means the remembered-tab redirect.
+  // A list the URL names stays named: removing its last narrow leaves `?filter=all`.
   const writeNarrows = useCallback((update: SearchParamsUpdate) => writeSearchParams((current) => {
     const next = update(current)
     const named = current.has('filter') || githubListNarrows(current) !== ''
     if (named && !next.has('filter') && githubListNarrows(next) === '') next.set('filter', 'all')
     return next
   }), [writeSearchParams])
-  return { rawFilterParam, filter, activeFilter, setFilterParam, narrows, url, writeNarrows }
+  return { fromPreview, rawFilterParam, filter, activeFilter, setFilterParam, narrows, url, writeNarrows }
 }
 
 /** Replace every value of `key` with `values` (none deletes it). */
@@ -70,9 +77,10 @@ function setAll(key: string, values: readonly string[]): SearchParamsUpdate {
 /** List filtering (#gh-filter): free-text search (by #id or any text) and a label narrow, the same
  *  two on issues and pull requests. Each is read from the URL and written back to it. Whose work
  *  a list shows is the sidebar filter's question (`useGithubSidebarFilter`), never a narrow's. */
-export function useGithubListFilters({ rawFilterParam, filter, narrows, url, writeNarrows }: GithubFilterParam) {
-  // The bare entry (no list key) may be the desktop's remembered-tab redirect.
-  const search = useGithubQueryParam(url.query, rawFilterParam !== null || narrows !== '', writeNarrows)
+export function useGithubListFilters({ fromPreview, rawFilterParam, filter, narrows, url, writeNarrows }: GithubFilterParam) {
+  // The PR panel can change the visible tab without changing the address.
+  const page = fromPreview ? 'preview' : rawFilterParam !== null || narrows !== '' ? 'list' : 'entry'
+  const search = useGithubQueryParam(url.query, page, writeNarrows)
   const { query, setQuery } = search
   const labelFilter = url.labels
   const setLabelFilter = (next: readonly string[]) => writeNarrows(setAll('label', next))
@@ -100,8 +108,8 @@ const QUERY_WRITE_DEBOUNCE_MS = 250
  *  written back after a pause. A `q` the box did not write (Back, a link) replaces the text, and
  *  so does a move to another page (a tab, a detail, Back to filters): the paused write would land
  *  on the page the user left, so it is dropped with the text. */
-function useGithubQueryParam(urlQuery: string, listInUrl: boolean, writeSearchParams: (update: SearchParamsUpdate) => void) {
-  const pathname = `${useLocation().pathname}${listInUrl ? '' : '#entry'}`
+function useGithubQueryParam(urlQuery: string, view: string, writeSearchParams: (update: SearchParamsUpdate) => void) {
+  const pathname = `${useLocation().pathname}#${view}`
   const [query, setQueryState] = useState(urlQuery)
   const written = useRef(urlQuery)
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
@@ -141,6 +149,7 @@ export function useGithubSidebarFilter(
   view: GithubView,
   gh: GithubData | undefined,
   { filter, activeFilter }: GithubFilterParam,
+  repo: GithubTaskRepo,
 ) {
   // Task join (Has a task / No task yet): this project's live runs, read through `taskReferences`.
   // Fetched only while such a filter is on; the sidebar asks for the same cache entry anyway.
@@ -148,8 +157,8 @@ export function useGithubSidebarFilter(
   const taskFilter = view === 'issues' && (activeFilter === 'no-task' || activeFilter === 'has-task')
   const runsQuery = useProjectRuns(projectScope, taskFilter)
   const taskNumbers = useMemo(
-    () => (runsQuery.data ? issueNumbersWithTask(runsQuery.data, gh?.repo, projectScope) : null),
-    [runsQuery.data, gh?.repo, projectScope],
+    () => (runsQuery.data ? issueNumbersWithTask(runsQuery.data, repo, projectScope) : null),
+    [runsQuery.data, repo, projectScope],
   )
   // Review requested / Checks failing: the existing `gh search prs` route with a qualifier. The
   // main rows are the HITS (capped at 50 by the server), never an intersection with the open list.

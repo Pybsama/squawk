@@ -2,13 +2,13 @@ import { useMemo } from 'react'
 import type { GithubItem, RunSummary } from '@open-mercato/cezar-api-client'
 
 import { useQueryScope } from '@/api/project-scope-context'
-import { useProjectRuns } from '@/api/queries'
+import { useProjectRunsForStart } from '@/api/project-runs'
 import { newTaskContentKey, useNewTaskContent, type StartedTask } from '@/lib/new-task-content'
 import { newTaskDraftId } from '@/lib/new-task-item'
 import { runStatusPresentation, type StatusPresentation } from '@/lib/status-semantics'
-import { isFinishedOrArchived } from '@/lib/task-groups'
+import { isFinishedOrArchived, isOwnedWorker } from '@/lib/task-groups'
 
-import { newestIssueTasks } from './github-sidebar-model'
+import { newestItemTasks, preferredTask, type GithubTaskRepo } from './github-sidebar-model'
 
 /** The task of an item: the newest live one that names it, or the one that just started from it. */
 export interface GithubRowTask {
@@ -17,31 +17,34 @@ export interface GithubRowTask {
   status: StatusPresentation | null
   /** Done, failed or cancelled: the item can start the next one. */
   finished: boolean
+  /** A later read failed. The link still works but we cannot rule out newer tasks. */
+  readFailed?: boolean
 }
 
 /** Null: the item has no task. `unknown`: nobody read the list of tasks yet, or it did not load. */
 export type ItemTaskState = GithubRowTask | null | 'unknown'
 
 /** The item can start a task: it has none, or its task is over. */
-export const canStartTask = (task: ItemTaskState): boolean => task === null || (task !== 'unknown' && task.finished)
+export const canStartTask = (task: ItemTaskState): boolean => task === null || (task !== 'unknown' && task.finished && !task.readFailed)
 
 export interface GithubTasks {
   runs: readonly RunSummary[] | undefined
-  newest: ReadonlyMap<number, RunSummary>
+  newest: ReturnType<typeof newestItemTasks>
+  retry: (() => void) | null
+  retrying: boolean
 }
 
 /**
- * The tasks of the issues of a list or a page. It reads the project's runs, the cache the sidebar and
+ * The tasks of the items of a list or a page. It reads the project's runs, the cache the sidebar and
  * the detail page's linked tasks already fill, so the list makes no request of its own for it.
  * `except` is the task whose own page shows the item.
  */
-export function useGithubTasks(repo: string | undefined, except?: string): GithubTasks {
+export function useGithubTasks(repo: GithubTaskRepo, except?: string): GithubTasks {
   const scope = useQueryScope()
-  const runs = useProjectRuns(scope, true, undefined, true).data
-  return useMemo(() => {
-    const others = runs?.filter(({ id }) => id !== except)
-    return { runs: others, newest: newestIssueTasks(others ?? [], repo, scope) }
-  }, [runs, except, repo, scope])
+  const { data, retry, retrying } = useProjectRunsForStart(scope)
+  const runs = useMemo(() => data?.filter(run => run.id !== except && !isOwnedWorker(run)), [data, except])
+  const newest = useMemo(() => newestItemTasks(runs ?? [], repo, scope), [runs, repo, scope])
+  return { runs, newest, retry, retrying }
 }
 
 /** What a row, a page or a tab shows for an item. One rule for every place that offers Start task. */
@@ -51,11 +54,13 @@ export function useItemTask(item: Pick<GithubItem, 'kind' | 'number' | 'title' |
   return itemTask(item, tasks, started)
 }
 
-function itemTask({ kind, number }: Pick<GithubItem, 'kind' | 'number'>, { runs, newest }: GithubTasks, started: StartedTask | null): ItemTaskState {
+function itemTask({ kind, number }: Pick<GithubItem, 'kind' | 'number'>, { runs, newest, retry }: GithubTasks, started: StartedTask | null): ItemTaskState {
   const mine = started ? runs?.find(({ id }) => id === started.runId) : undefined
   if (started && !mine && !started.listed) return { runId: started.runId, status: null, finished: false }
-  // Only an issue has its tasks in the list. A pull request shows the task that started from its page.
-  if (kind === 'issue' && runs === undefined) return 'unknown'
-  const run = (kind === 'issue' ? newest.get(number) : undefined) ?? (mine?.archived ? undefined : mine)
-  return run ? { runId: run.id, status: runStatusPresentation(run), finished: isFinishedOrArchived(run) } : null
+  if (!runs) return 'unknown'
+  const linked = newest[kind].get(number)
+  // The started task can reach the list before its reference. It competes on the same terms.
+  const run = mine && !mine.archived ? preferredTask(linked, mine) : linked
+  if (!run) return retry ? 'unknown' : null
+  return { runId: run.id, status: runStatusPresentation(run), finished: isFinishedOrArchived(run), readFailed: !!retry }
 }

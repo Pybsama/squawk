@@ -187,10 +187,64 @@ const start = () => {
   waitForPanel(false)
 }
 /** The task that the shown item links to. It is running, or it is already over. */
-const linkedTask = async (place: 'header' | 'row') => {
-  const id = browser.waitForValue<string>(`document.querySelector('${openTask(place)}')?.getAttribute('href').split('/').pop()`)
+const linkedTask = async (place: 'header' | 'row', row = '') => {
+  const id = browser.waitForValue<string>(`document.querySelector('${row}${openTask(place)}')?.getAttribute('href').split('/').pop()`)
   return getJson<{ id: string; task: string; issueNumber?: number }>(`${baseUrl}/api/v1/runs/${id}`)
 }
+
+it('Intake follows the panel entry across reload and Back, and J/K work beside the panel, not inside it', () => {
+  const search = `?filter=all&q=${ISSUE}`
+  const row = (n: number) => `[data-slot="gh-row"][data-number="${n}"]`
+  const action = (n: number) => `${row(n)} + [data-slot="gh-row-actions"] [data-action="gh-row-start"]`
+  // Press once. Repeating a movement could skip the row whose focus we need to measure.
+  const waitForRowFocus = (n: number) => browser.waitForFunction(`document.activeElement === document.querySelector('${row(n)}')`)
+  const expectFocus = (selector: string) => {
+    expect(waitForSettledSample(browser, `document.activeElement === document.querySelector('${selector}')`)).toBe(true)
+  }
+  const onTab = (name: string) => browser.waitForFunction(`document.querySelector('[data-slot="gh-tabs"] a[aria-current="page"]')?.textContent.startsWith('${name}')`)
+  const split = () => {
+    waitForPanel(false)
+    browser.waitForFunction(`document.querySelector('[data-slot="gh-preview"] ${row(124)}') !== null && document.querySelector('${action(ISSUE)}')?.disabled === false`)
+    expect(browser.evaluate('location.search')).toBe(search)
+    expect(browser.evaluate(`document.querySelector('[data-slot="gh-search"]').value`)).toBe(String(ISSUE))
+  }
+  browser.goto(`${baseUrl}${project}/github${search}`)
+  split()
+  // The dry-run draft has failing checks. Enter on its button opens the panel, not the detail.
+  browser.waitForFunction(`document.querySelector('${action(124)}')?.disabled === false`)
+  browser.evaluate(`document.querySelector('${action(124)}').focus()`)
+  browser.press('Enter')
+  promptFocused()
+  onTab('Pull requests')
+  browser.press('j')
+  expectFocus(prompt)
+  browser.evaluate(`document.querySelector('${close}').focus()`)
+  browser.press('k')
+  expectFocus(close)
+  browser.evaluate(`document.querySelector('${row(PR)}').focus()`)
+  browser.press('Shift+j')
+  expectFocus(row(PR))
+  browser.press('j')
+  waitForRowFocus(124)
+  browser.press('k')
+  waitForRowFocus(PR)
+  browser.evaluate(`document.documentElement.dataset.beforeReload = 'yes'; location.reload()`)
+  browser.waitForFunction(`!document.documentElement.dataset.beforeReload`)
+  waitForPanel(true)
+  onTab('Pull requests')
+  expect(browser.evaluate(`document.querySelector('[data-slot="gh-search"]').value`)).toBe('')
+  browser.click(close)
+  split()
+  clickInView(browser, action(ISSUE))
+  promptFocused()
+  onTab('Issues')
+  browser.evaluate('history.back()')
+  split()
+  openPanel()
+  onTab('Issues')
+  browser.press('Escape')
+  split()
+}, 90_000)
 
 it('the issue page scrolls beside the panel, and a task that starts there shows on the issue', async () => {
   browser.setViewport(1440, 500)
@@ -218,8 +272,21 @@ it('the issue page scrolls beside the panel, and a task that starts there shows 
   browser.goto(`${baseUrl}${project}/github?filter=all`)
   const row = `[data-slot="gh-row"][data-number="${ISSUE}"]`
   browser.waitForFunction(`document.querySelector('${row}') !== null`)
-  clickInView(browser, row)
-  expect((await linkedTask('row')).id).toBe(task.id)
+  expect((await linkedTask('row', `${row} + [data-slot="gh-row-actions"] `)).id).toBe(task.id)
+}, 90_000)
+
+it('a start from an issue row keeps the list and links that row to the new task', async () => {
+  const actions = '[data-slot="gh-row"][data-number="139"] + [data-slot="gh-row-actions"] '
+  browser.goto(`${baseUrl}${project}/github`)
+  clickInView(browser, `${actions}[data-action="gh-row-start"]`)
+  promptFocused()
+  pathShown(browser, `${project}/github`)
+  browser.fill(prompt, 'Work on the issue from Intake.')
+  start()
+  pathShown(browser, `${project}/github`)
+  const task = await linkedTask('row', actions)
+  expect(task.issueNumber).toBe(139)
+  expect(task.task).toContain('Work on the issue from Intake.')
 }, 90_000)
 
 it('a task that starts from a pull request has the link to it, and its page links to the task', async () => {

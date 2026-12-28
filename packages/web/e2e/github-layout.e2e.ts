@@ -11,7 +11,7 @@ import { openItemPanel, openSourceMenu, PANEL_PROMPT } from './new-task-panel.te
 
 const sessionId = `e2e-ghl-${process.pid}`
 const REVIEW_PHONE = { width: 360, height: 640 }
-/** Beside the filter list, too narrow for the rows' one-line form (`@4xl`, 896px). */
+/** The narrowest two-column page. */
 const STACKED = { width: 1100, height: 900 }
 const WIDE = { width: 1720, height: 900 }
 
@@ -20,29 +20,21 @@ let baseUrl: GitHubFixture['baseUrl']
 let forgeAvailable: GitHubFixture['forgeAvailable']
 let api: GitHubFixture['api']
 let scoped: GitHubFixture['scoped']
-let rememberGithubView: GitHubFixture['rememberGithubView']
 let waitForGitHubSurface: GitHubFixture['waitForGitHubSurface']
 let openGitHub: GitHubFixture['openGitHub']
 let clickGitHubTab: GitHubFixture['clickGitHubTab']
 
 beforeAll(async () => {
-  ({ browser, baseUrl, forgeAvailable, api, scoped, rememberGithubView, waitForGitHubSurface, openGitHub, clickGitHubTab } = await createGitHubFixture(sessionId))
+  ({ browser, baseUrl, forgeAvailable, api, scoped, waitForGitHubSurface, openGitHub, clickGitHubTab } = await createGitHubFixture(sessionId))
 })
 
-beforeEach(async () => {
-  await rememberGithubView('issues')
+beforeEach(() => {
   browser.setViewport(DESKTOP.width, DESKTOP.height)
   browser.goto('about:blank')
 })
 
-afterAll(async () => {
-  try {
-    browser?.close()
-  } finally {
-    // Tests in this file click the Pull requests tab, which persists githubView: 'prs' on the
-    // shared server; reset it so later specs in a shuffled shard do not inherit it.
-    await rememberGithubView?.('issues')
-  }
+afterAll(() => {
+  browser?.close()
 })
 
 /** The link to GitHub that the shell has at this width: the bar's station, else the phone's tab. */
@@ -50,9 +42,8 @@ const githubLink = (width: number) => width < 768
   ? `[data-slot="mobile-tab-bar"] a[href="${scoped('/github')}"]`
   : `${station('github')}[href="${scoped('/github')}"]`
 
-// hearsay-tools/squawk#4417: one full-width column inside TablePage, like Skills. A row opens a
-// summary in place; the detail is a page of its own with Back to the same list.
-const SINGLE_COLUMN = `(() => {
+// The detail is a page of its own with Back to the same list.
+const LIST_COLUMN = `(() => {
   const list = document.querySelector('[data-slot="gh-list"]');
   const header = document.querySelector('[data-slot="gh-header"]');
   const main = document.querySelector('[data-slot="main"]');
@@ -67,24 +58,22 @@ const SINGLE_COLUMN = `(() => {
     overflow: document.documentElement.scrollWidth > innerWidth || main.scrollWidth > main.clientWidth + 1,
   };
 })()`
-const SINGLE_COLUMN_OK = {
+const LIST_COLUMN_OK = {
   listFillsBody: true, listBelowHeader: true, noDetail: true, noHandle: true, listScrollsWithPage: true, overflow: false,
 }
 
-const ROW_SUMMARY = (number: number) => `(() => {
+const ROW_ACTION = (number: number) => `(() => {
   const row = document.querySelector('[data-slot="gh-row"][data-number="${number}"]');
-  const summary = row?.nextElementSibling;
+  const shell = row?.closest('[data-slot="gh-row-shell"]');
   const list = document.querySelector('[data-slot="gh-list"]');
-  if (!row || !summary || summary.getAttribute('data-slot') !== 'gh-row-summary' || !list) return null;
-  const open = summary.querySelector('[data-action="gh-row-open"]');
-  const task = summary.querySelector('[data-action="gh-row-start"], [data-action="gh-row-view-task"]');
-  if (!open || !task) return null;
-  const s = summary.getBoundingClientRect(), l = list.getBoundingClientRect();
+  if (!row || !shell || !list) return null;
+  const actions = shell.querySelectorAll('[data-slot="gh-row-actions"] > :is(button, a):not([aria-haspopup])');
+  const s = shell.getBoundingClientRect(), l = list.getBoundingClientRect();
   const main = document.querySelector('[data-slot="main"]');
   return {
-    expanded: row.getAttribute('aria-expanded') === 'true',
+    actions: actions.length,
     insideList: s.left >= l.left - 1 && s.right <= l.right + 1,
-    actionsTall: [open, task].every(el => el.getBoundingClientRect().height >= (innerWidth < 768 ? 44 : 28)),
+    actionsTall: [row, ...actions].every(el => el.getBoundingClientRect().height >= (innerWidth < 768 ? 44 : 28)),
     overflow: document.documentElement.scrollWidth > innerWidth || main.scrollWidth > main.clientWidth + 1,
   };
 })()`
@@ -105,7 +94,7 @@ const DETAIL_PAGE = `(() => {
 
 it.each([{ width: 1440, height: 900 }, REVIEW_PHONE].flatMap(viewport =>
   (['light', 'dark'] as const).flatMap(theme => (['issues', 'prs'] as const).map(view => ({ ...viewport, theme, view })))))(
-  'lists $view in one column, opens a row in place and the detail as a page at $width / $theme (hearsay-tools/squawk#4417)',
+  'lists $view with one action and opens the detail as a page at $width / $theme (hearsay-tools/squawk#4417)',
   async ({ width, height, theme, view }) => {
     expect(forgeAvailable).toBe(true)
     const gh = await api<GithubPayload>('/api/v1/github')
@@ -114,17 +103,15 @@ it.each([{ width: 1440, height: 900 }, REVIEW_PHONE].flatMap(viewport =>
     browser.setViewport(width, height)
     await openGitHub(view === 'issues' ? '/github?filter=all' : '/github/prs')
     browser.evaluate(`document.documentElement.classList.toggle('light', ${theme === 'light'})`)
-    expect(waitForSettledSample(browser, SINGLE_COLUMN)).toEqual(SINGLE_COLUMN_OK)
+    expect(waitForSettledSample(browser, LIST_COLUMN)).toEqual(LIST_COLUMN_OK)
 
-    // Scroll the row into view, settle, then click.
-    clickInView(browser, `[data-slot="gh-row"][data-number="${first.number}"]`)
-    expect(waitForSettledSample(browser, ROW_SUMMARY(first.number))).toEqual({
-      expanded: true, insideList: true, actionsTall: true, overflow: false,
+    expect(waitForSettledSample(browser, ROW_ACTION(first.number))).toEqual({
+      actions: 1, insideList: true, actionsTall: true, overflow: false,
     })
     settleVisual(browser, '[data-route="github"]', { theme, idle: true })
-    browser.screenshot(`${artifactsDir}/github-single-column-${view}-${width}-${theme}.png`, { viewport: true })
+    browser.screenshot(`${artifactsDir}/github-list-${view}-${width}-${theme}.png`, { viewport: true })
 
-    clickInView(browser, `[data-slot="gh-row"][data-number="${first.number}"] + [data-slot="gh-row-summary"] [data-action="gh-row-open"]`)
+    clickInView(browser, `[data-slot="gh-row"][data-number="${first.number}"]`)
     const detailPath = scoped(`/github/${view}/${first.number}`)
     pathShown(browser, detailPath)
     expect(waitForSettledSample(browser, DETAIL_PAGE)).toEqual({ fullWidth: true, noList: true, backVisible: true, overflow: false })
@@ -132,14 +119,14 @@ it.each([{ width: 1440, height: 900 }, REVIEW_PHONE].flatMap(viewport =>
 
     browser.click(width < 768 ? '[data-slot="mobile-back"]' : '[data-slot="gh-back"]')
     pathShown(browser, scoped(view === 'issues' ? '/github' : '/github/prs'))
-    expect(waitForSettledSample(browser, SINGLE_COLUMN)).toEqual(SINGLE_COLUMN_OK)
-    // Back lands on the row the detail was opened from, still open and in view.
+    expect(waitForSettledSample(browser, LIST_COLUMN)).toEqual(LIST_COLUMN_OK)
+    // Back lands on the row the detail was opened from, in view.
     expect(waitForSettledSample(browser, `(() => {
       const row = document.querySelector('[data-slot="gh-row"][data-number="${first.number}"]');
       if (!row) return null;
       const r = row.getBoundingClientRect();
-      return { expanded: row.getAttribute('aria-expanded'), inView: r.top >= 0 && r.bottom <= innerHeight };
-    })()`)).toEqual({ expanded: 'true', inView: true })
+      return { inView: r.top >= 0 && r.bottom <= innerHeight };
+    })()`)).toEqual({ inView: true })
   },
   60_000,
 )
@@ -185,7 +172,6 @@ describe('the GitHub tab against the live dry-run server', () => {
       // Land somewhere else first, install the stub, then reach GitHub by a CLIENT
       // navigation — the same order the loading/empty/error cases below use, because a
       // `goto` would reload the page and take the stub with it.
-      await rememberGithubView('issues')
       browser.goto(`${baseUrl}${scoped('/')}`)
       browser.waitForFunction(`document.querySelector('${githubLink(viewport.width)}') !== null`)
       browser.evaluate(`(() => {
@@ -204,7 +190,7 @@ describe('the GitHub tab against the live dry-run server', () => {
       waitForGitHubSurface(scoped('/github'))
 
       for (const view of ['issues', 'prs'] as const) {
-        clickGitHubTab(view === 'issues' ? '/github' : '/github/prs')
+        if (view === 'prs') clickGitHubTab('/github/prs')
         browser.waitForFunction(
           `document.querySelector('[data-slot="gh-row"]')?.getAttribute('data-kind') === ${JSON.stringify(view === 'issues' ? 'issue' : 'pr')}
              && document.querySelector('[data-slot="gh-row"]').textContent.includes(${JSON.stringify(longTitle)})`,
@@ -221,17 +207,14 @@ describe('the GitHub tab against the live dry-run server', () => {
           const metaRect = meta.getBoundingClientRect()
           const labelsRect = labels?.getBoundingClientRect()
           const lineHeight = Number.parseFloat(titleStyle.lineHeight)
-          const shown = [...meta.children].filter((child) => child.checkVisibility() && child.getBoundingClientRect().width > 0)
           return {
             titleLines: Math.round(titleRect.height / lineHeight),
             titleClamped: title.scrollHeight > title.clientHeight,
             titleOverflowing: title.scrollWidth > title.clientWidth,
             refOffset: Math.abs(refRect.top - titleRect.top),
             refBeforeTitle: refRect.right <= titleRect.left,
-            labelsBelowTitle: !labelsRect || (labelsRect.top >= titleRect.bottom && labelsRect.left === titleRect.left),
-            metaBesideTitle: metaRect.left >= titleRect.right && Math.abs(metaRect.top - titleRect.top) <= 1,
-            metaBelowLabels: metaRect.top >= (labelsRect?.bottom ?? titleRect.bottom) && metaRect.left === titleRect.left,
-            metaLines: new Set(shown.map((child) => Math.round(child.getBoundingClientRect().top + child.getBoundingClientRect().height / 2))).size,
+            labelsBelowTitle: !labelsRect || (labelsRect.top >= titleRect.bottom && labelsRect.left >= titleRect.left && labelsRect.right <= metaRect.right + 1),
+            metaBelowTitle: metaRect.top >= titleRect.bottom && metaRect.left === titleRect.left,
             authorInRow: row.textContent.includes(${JSON.stringify(longAuthor)}),
             pageOverflow: document.documentElement.scrollWidth > innerWidth,
             listWidth: document.querySelector('[data-slot="gh-list"]').getBoundingClientRect().width,
@@ -246,9 +229,7 @@ describe('the GitHub tab against the live dry-run server', () => {
           refOffset: number
           refBeforeTitle: boolean
           labelsBelowTitle: boolean
-          metaBesideTitle: boolean
-          metaBelowLabels: boolean
-          metaLines: number
+          metaBelowTitle: boolean
           authorInRow: boolean
           pageOverflow: boolean
           listWidth: number
@@ -260,8 +241,7 @@ describe('the GitHub tab against the live dry-run server', () => {
         observations.push({ viewport, theme, density, view, ...facts })
         // The row really is laying out the long title, and it came from the payload.
         expect(facts.titleText).toBe(longTitle)
-        // The author is named in the opened summary, never in the folded row.
-        expect(facts.authorInRow).toBe(false)
+        expect(facts.authorInRow).toBe(view === 'prs')
         expect(facts.light).toBe(theme === 'light')
         expect(facts.appliedDensity).toBe(density)
         // The number chip leads the row on the title's first line; labels sit under the title.
@@ -270,21 +250,16 @@ describe('the GitHub tab against the live dry-run server', () => {
         expect(facts.labelsBelowTitle).toBe(true)
         expect(facts.pageOverflow).toBe(false)
         if (viewport.width === REVIEW_PHONE.width) {
-          // A narrow list clamps the title and wraps the facts under the labels.
+          // A narrow list clamps the title and wraps labels and facts below it.
           expect(facts.titleLines).toBe(2)
           expect(facts.titleClamped).toBe(true)
-          expect(facts.metaBelowLabels).toBe(true)
-        } else if (viewport.width === STACKED.width) {
-          // Beside the filter list the row keeps its stacked form, and the whole title fits.
-          expect(facts.titleClamped).toBe(false)
-          expect(facts.titleOverflowing).toBe(false)
-          expect(facts.metaBelowLabels).toBe(true)
+          expect(facts.metaBelowTitle).toBe(true)
         } else {
-          // A wide list shows the whole title and keeps the facts in one line beside it.
+          // Metadata follows the title even in the full-width PR list.
+          expect(facts.titleClamped).toBe(false)
           expect(facts.titleLines).toBeGreaterThanOrEqual(1)
           expect(facts.titleOverflowing).toBe(false)
-          expect(facts.metaBesideTitle).toBe(true)
-          expect(facts.metaLines).toBe(1)
+          expect(facts.metaBelowTitle).toBe(true)
           expect(facts.listWidth).toBeGreaterThan(0)
         }
       }
@@ -504,7 +479,7 @@ it.each([{ width: 1440, height: 900 }, REVIEW_PHONE].flatMap(viewport => (['issu
       if (url.searchParams.get('refresh') !== '1') return Promise.resolve(json());
       return new Promise(resolve => { window.__finishRefresh = () => resolve(json()); });
     };
-    history.pushState(null, '', '${scoped(view === 'issues' ? '/github?filter=all' : '/github/prs?filter=all-prs')}'); dispatchEvent(new PopStateEvent('popstate'));
+    history.pushState(null, '', '${scoped(view === 'issues' ? '/github?filter=all' : '/github/prs?filter=all')}'); dispatchEvent(new PopStateEvent('popstate'));
   })()`)
   browser.waitForFunction(`document.querySelector('[data-slot="gh-filter-toolbar"]') !== null && document.querySelector('[data-slot="gh-row"]') !== null`)
   settleVisual(browser, '[data-route="github"]', { idle: true })

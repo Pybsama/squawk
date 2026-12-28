@@ -25,7 +25,6 @@ import { Navigate as ScopedNavigate, Redirect, pathnameProjectId, stripProjectPr
 import { StationTableLoading } from './routes/station-table-loading'
 import { ActivityLoading } from './routes/activity/activity-loading'
 import { GithubLoading } from './routes/github/github-loading'
-import { GithubLayout } from './routes/github/github-sidebar'
 import { NewTaskRoute } from './routes/new-task'
 import { NoProjectsRoute } from './routes/no-projects'
 import { NotFoundRoute } from './routes/not-found'
@@ -536,56 +535,48 @@ function projectScopeRoute(settings: ReturnType<typeof useSettingsSections>) {
       </Route>
       {/* The GitHub tab (R6 Step 1.1): issues and PRs are separate list URLs, each item a
           deep link. The nav item is forge-gated in the shell; the routes stay reachable so a
-          pasted link renders the honest unavailable explainer instead of a 404. The bare
-          `/github` is the one URL that restores the last-selected tab (#417) — `/github/prs`
-          and the `:n` deep links are always exactly what they say. */}
-      <Route element={<GithubLayout />}>
-        <Route
-          path="github"
-          element={
-            <Suspense fallback={<GithubLoading />}>
-              {/* `GithubRoute` itself, with `index`, rather than a wrapper component: React
-                  reconciles by element type, so any other type here would unmount the route on
-                  the hop to `github/issues/:n` and reset its search text — losing the very
-                  cross-state hit the user clicked (#730). The `prs` pair below already renders
-                  one type across its two paths, which is why it never had that bug. */}
-              <GithubRoute view="issues" index />
-            </Suspense>
-          }
-        />
-        <Route
-          path="github/prs"
-          element={
-            <Suspense fallback={<GithubLoading />}>
-              <GithubRoute view="prs" />
-            </Suspense>
-          }
-        />
-        <Route
-          path="github/issues/:n"
-          element={
-            <Suspense fallback={<GithubLoading />}>
-              <GithubRoute view="issues" />
-            </Suspense>
-          }
-        />
-        <Route
-          path="github/prs/:n"
-          element={
-            <Suspense fallback={<GithubLoading />}>
-              <GithubRoute view="prs" />
-            </Suspense>
-          }
-        />
-        <Route
-          path="github/prs/:n/changes"
-          element={
-            <Suspense fallback={<GithubLoading />}>
-              <GithubRoute view="prs" changes />
-            </Suspense>
-          }
-        />
-      </Route>
+          pasted link renders the honest unavailable explainer instead of a 404. */}
+      <Route
+        path="github"
+        element={
+          <Suspense fallback={<GithubLoading />}>
+            {/* The list and detail must share a component type so the search survives (#730). */}
+            <GithubRoute view="issues" />
+          </Suspense>
+        }
+      />
+      <Route
+        path="github/prs"
+        element={
+          <Suspense fallback={<GithubLoading />}>
+            <GithubRoute view="prs" />
+          </Suspense>
+        }
+      />
+      <Route
+        path="github/issues/:n"
+        element={
+          <Suspense fallback={<GithubLoading />}>
+            <GithubRoute view="issues" />
+          </Suspense>
+        }
+      />
+      <Route
+        path="github/prs/:n"
+        element={
+          <Suspense fallback={<GithubLoading />}>
+            <GithubRoute view="prs" />
+          </Suspense>
+        }
+      />
+      <Route
+        path="github/prs/:n/changes"
+        element={
+          <Suspense fallback={<GithubLoading />}>
+            <GithubRoute view="prs" changes />
+          </Suspense>
+        }
+      />
       {/* The skills catalog (R6 Step 1.4) — its own top-level surface, no settings sub-nav.
           `/settings/skills` redirects here (below) so pasted links keep working. */}
       <Route

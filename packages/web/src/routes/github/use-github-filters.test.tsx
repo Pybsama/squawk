@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import type { SearchParamsUpdate } from '@/lib/use-search-params-writer'
 
-import type { GithubFilter } from './github-sidebar-model'
+import type { GithubFilter } from './github-filter-names'
 import { useGithubListFilters, type GithubFilterParam } from './use-github-filters'
 
 // The hook reads the URL through `GithubFilterParam`, so the URL here is whatever the test says.
@@ -13,7 +13,7 @@ import { useGithubListFilters, type GithubFilterParam } from './use-github-filte
 function filterParam(filter: GithubFilter | null, search: string, writeNarrows: (update: SearchParamsUpdate) => void): GithubFilterParam {
   const params = new URLSearchParams(search)
   return {
-    rawFilterParam: filter, filter, activeFilter: filter ?? 'all', setFilterParam: () => {},
+    fromPreview: false, rawFilterParam: filter, filter, activeFilter: filter ?? 'all', setFilterParam: () => {},
     narrows: search,
     url: { query: params.get('q') ?? '', labels: params.getAll('label') },
     writeNarrows,

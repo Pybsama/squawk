@@ -1,4 +1,4 @@
-import { ISSUE_142, ISSUE_139, PR_137, GITHUB, COMMENT_TEXT, COMMENT_IMAGE, REVIEW_CHANGES, THREAD, type SentRequest, jsonResponse, stubFetch, renderAt, rows, detail, changesRequested, health, expandRow, openItem } from './github.testkit'
+import { ISSUE_142, ISSUE_139, PR_137, GITHUB, COMMENT_TEXT, COMMENT_IMAGE, REVIEW_CHANGES, THREAD, type SentRequest, jsonResponse, stubFetch, renderAt, rows, detail, changesRequested, health, rowLink, openItem } from './github.testkit'
 import { RUN_STATUS } from '@open-mercato/cezar-api-client/contract/test-factories.testkit'
 
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
@@ -68,7 +68,7 @@ describe('the GitHub tab lists', () => {
     stubFetch({ 'GET /api/v1/github?limit=50': () => new Promise<Response>(() => {}) })
     renderAt('/github')
     const title = screen.getByRole('heading', { level: 1 })
-    expect(title.textContent).toBe('Issues and pull requests · Loading')
+    expect(title.textContent).toBe('Issues and pull requests')
     expect(screen.getByRole('heading', { level: 2, name: 'Loading GitHub…' })).toBeTruthy()
     const shell = title.closest('[data-slot="page-shell"]')
     expect(shell).not.toBeNull()
@@ -79,7 +79,7 @@ describe('the GitHub tab lists', () => {
     stubFetch({ 'GET /api/v1/github?limit=50': () => jsonResponse({ error: 'Offline' }, 500) })
     renderAt('/github')
     expect(await screen.findByRole('heading', { level: 2, name: 'Could not load GitHub' })).toBeTruthy()
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests · All open')
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests')
   })
 
   it('keeps a detail error as the only heading without an Intake masthead', async () => {
@@ -93,7 +93,7 @@ describe('the GitHub tab lists', () => {
     stubFetch({ 'GET /api/v1/github?limit=50': () => jsonResponse({ ...GITHUB, issues: [], prs: [] }) })
     renderAt('/github')
     expect(await screen.findByText('No open issues.')).toBeTruthy()
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests · All open')
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests')
   })
 
   it('/github renders the header, both count tabs and one column of issue rows, with no detail', async () => {
@@ -101,12 +101,8 @@ describe('the GitHub tab lists', () => {
     renderAt('/github')
 
     await waitFor(() => expect(document.querySelector('[data-slot="gh-header"]')).not.toBeNull())
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests · All open')
-    // The view qualifier is muted and regular weight, like "Activity · acme-api".
-    const qualifier = document.querySelector('[data-slot="gh-title-qualifier"]')!
-    expect(qualifier.textContent).toBe('· All open')
-    expect(qualifier.className).toContain('font-normal')
-    expect(qualifier.className).toContain('text-muted-foreground')
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests')
+    expect(document.querySelector('[data-gh-filter="all"]')?.getAttribute('aria-current')).toBe('page')
     const subtitle = document.querySelector('[data-slot="page-header-subtitle"]')!
     expect(subtitle.textContent).toContain('acme/demo')
     expect(document.querySelector('[data-slot="gh-repo"]')?.textContent).toBe('acme/demo')
@@ -127,106 +123,43 @@ describe('the GitHub tab lists', () => {
 
     await waitFor(() => expect(rows()).toHaveLength(2))
     expect(rows().map((row) => row.dataset.number)).toEqual(['142', '139'])
-    // The list is one column: no item opens beside it until the reader picks one.
-    expect(rows().map((row) => row.getAttribute('aria-expanded'))).toEqual(['false', 'false'])
+    expect(rows().map(row => row.getAttribute('href'))).toEqual(['/github/issues/142', '/github/issues/139'])
+    expect([...rowLink(142).querySelectorAll('[data-slot="gh-label"]')].map(chip => chip.textContent)).toEqual(ISSUE_142.labels)
     expect(detail()).toBeNull()
     expect(document.querySelector('[data-slot="gh-detail"]')).toBeNull()
   })
 
-  it('opens one row summary at a time, with its body, author and quick actions (hearsay-tools/squawk#4417)', async () => {
+  it('Back from a detail returns to the list and remembers the row it opened', async () => {
     stubFetch()
     renderAt('/github')
     await waitFor(() => expect(rows()).toHaveLength(2))
-    const rowLabels = () => [...rows()[0]!.querySelectorAll('[data-slot="gh-label"]')].map((chip) => chip.textContent)
-    expect(rowLabels()).toEqual(ISSUE_142.labels)
-
-    const summary = await expandRow('142')
-    expect(rows()[0]?.getAttribute('aria-expanded')).toBe('true')
-    expect(rows()[0]?.getAttribute('aria-controls')).toBe(summary.id)
-    await waitFor(() => expect(summary.querySelector('[data-slot="gh-row-body"]')?.textContent).toContain('Repro: log in'))
-    // The label pills stay in the row when it opens; the summary does not repeat them.
-    expect(rowLabels()).toEqual(ISSUE_142.labels)
-    expect(summary.querySelector('[data-slot="gh-label"]')).toBeNull()
-    // The author leaves the folded row and is named in the summary.
-    expect(rows()[0]!.textContent).not.toContain(ISSUE_142.author)
-    expect(summary.querySelector('[data-slot="gh-row-facts"]')?.textContent).toBe(`Opened by ${ISSUE_142.author}`)
-    // The virtualizer hides rows from the accessibility tree until jsdom measures them.
-    const open = summary.querySelector('[data-action="gh-row-open"]')!
-    const start = summary.querySelector('[data-action="gh-row-start"]')!
-    expect([open.textContent, open.getAttribute('href')]).toEqual(['Open issue', '/github/issues/142'])
-    expect(start.textContent).toBe('Start task')
-
-    // Opening another row closes the first; clicking the open row again closes it.
-    await expandRow('139')
-    expect(rows().map((row) => row.getAttribute('aria-expanded'))).toEqual(['false', 'true'])
-    fireEvent.click(rows()[1]!)
-    expect(document.querySelector('[data-slot="gh-row-summary"]')).toBeNull()
-  })
-
-  it('a row summary keeps the body’s paragraph breaks and parses fences as Markdown', async () => {
-    stubFetch({ 'GET /api/v1/github/comments/issue/139': () => jsonResponse({
-      available: true, comments: [], detail: { body: '## Context / Why\nFirst paragraph ends.\n\n````markdown\n```sh\nnot prose\n```\n````\n\nSecond paragraph.\n\n![shot](https://example.com/shot.png)' },
-    }) })
-    renderAt('/github')
-    await waitFor(() => expect(rows()).toHaveLength(2))
-    const summary = await expandRow('139')
-    const excerpt = await waitFor(() => {
-      const el = summary.querySelector<HTMLElement>('[data-slot="gh-row-excerpt"]')
-      if (!el) throw new Error('the summary has no excerpt yet')
-      return el
-    })
-    // Paragraphs stay separate blocks, never "ends.See".
-    await waitFor(() => expect([...excerpt.querySelectorAll('p')].map((p) => p.textContent)).toEqual(['First paragraph ends.', 'Second paragraph.']))
-    // The four-backtick example stays one code block, which the excerpt leaves to the detail page.
-    expect(excerpt.querySelectorAll('[data-streamdown="code-block"], pre')).not.toHaveLength(0)
-    // A preview, not a second copy of the links: nothing in it takes focus before the row's actions.
-    expect(excerpt.hasAttribute('inert')).toBe(true)
-    // Opening a row loads no remote image: the image stays inert text.
-    expect(excerpt.querySelector('img')).toBeNull()
-    expect(excerpt.textContent).toContain('[Image: shot]')
-  })
-
-  it('a row summary tells a failed description read from an empty description', async () => {
-    stubFetch({ 'GET /api/v1/github/comments/issue/139': () => jsonResponse({ available: false, reason: 'gh is offline' }) })
-    renderAt('/github')
-    await waitFor(() => expect(rows()).toHaveLength(2))
-    const summary = await expandRow('139')
-    await waitFor(() => expect(summary.querySelector('[data-slot="gh-row-body-unavailable"]')?.textContent)
-      .toBe('Description unavailable. Use Refresh to try again.'))
-    expect(summary.textContent).not.toContain('(no description)')
-  })
-
-  it('Back from a detail returns to the list with the row it opened still open', async () => {
-    stubFetch()
-    renderAt('/github')
-    await waitFor(() => expect(rows()).toHaveLength(2))
-    const summary = await expandRow('139')
-    fireEvent.click(summary.querySelector('[data-action="gh-row-open"]')!)
+    fireEvent.click(rowLink(139))
     await waitFor(() => expect(detail()?.textContent).toContain('Add --json flag'))
     fireEvent.click(document.querySelector('[data-slot="gh-back"]')!)
     await waitFor(() => expect(rows()).toHaveLength(2))
-    expect(rows().map((row) => row.getAttribute('aria-expanded'))).toEqual(['false', 'true'])
+    expect(rows().filter(row => row.dataset.returning).map(row => row.dataset.number)).toEqual(['139'])
   })
 
-  it('a row summary’s Start task opens the panel for the item and leaves the list as it is', async () => {
+  it('a row’s Start task opens the panel for the item and leaves the list as it is', async () => {
     const sent = stubFetch()
     renderAt('/github')
     await waitFor(() => expect(rows()).toHaveLength(2))
-    const summary = await expandRow('142')
-    await waitFor(() => expect(summary.querySelector<HTMLButtonElement>('[data-action="gh-row-start"]')!.disabled).toBe(false))
-    fireEvent.click(summary.querySelector('[data-action="gh-row-start"]')!)
+    const shell = rowLink(142).parentElement!
+    await waitFor(() => expect(shell.querySelector<HTMLButtonElement>('[data-action="gh-row-start"]')!.disabled).toBe(false))
+    fireEvent.click(shell.querySelector('[data-action="gh-row-start"]')!)
     expect(openPanel).toHaveBeenCalledExactlyOnceWith('default', { kind: 'issue', number: 142, title: ISSUE_142.title, url: ISSUE_142.url })
-    expect(rows()[0]?.getAttribute('aria-expanded')).toBe('true')
+    expect(rows().map(row => row.dataset.number)).toEqual(['142', '139'])
     expect(sent.filter(({ method }) => method === 'POST')).toEqual([])
   })
 
-  // Page actions registered for `/github` render in the desktop masthead and disappear when absent.
+  // Page actions registered for `/github` render in the pull request footer and disappear when absent.
   it('renders registered /github page actions only when health publishes them', async () => {
     stubFetch()
-    renderAt('/github')
+    renderAt('/github/prs')
     await waitFor(() => expect(document.querySelector('[data-slot="gh-header"]')).not.toBeNull())
     expect(screen.queryByRole('link', { name: 'Set up automations' })).toBeNull()
 
+    expect(document.querySelector('[data-slot="gh-list-links"]')).toBeNull()
     cleanup()
     stubFetch({
       'GET /api/v1/health': () => jsonResponse({
@@ -239,6 +172,9 @@ describe('the GitHub tab lists', () => {
       }),
     })
     renderAt('/github')
+    await waitFor(() => expect(rows()).toHaveLength(2))
+    expect(screen.queryByRole('link', { name: 'Set up automations' })).toBeNull()
+    fireEvent.click(document.querySelector('[data-slot="gh-tabs"] a[href="/github/prs"]')!)
     const setupLink = await screen.findByRole('link', { name: 'Set up automations' })
     expect(setupLink.getAttribute('href')).toBe('/automations/new')
     const exportLink = screen.getByRole('link', { name: 'Export JSON' })
@@ -274,8 +210,7 @@ describe('the GitHub tab lists', () => {
     renderAt('/github/prs')
 
     await waitFor(() => expect(rows()).toHaveLength(1))
-    const summary = await expandRow('137')
-    expect(summary.querySelector('[data-action="gh-row-open"]')?.getAttribute('href')).toBe('/github/prs/137')
+    expect(rowLink(137).getAttribute('href')).toBe('/github/prs/137')
   })
 
   it('a PR row hydrates its checks glyph lazily by outcome (#664); an issue row shows none', async () => {
@@ -453,7 +388,9 @@ describe('the GitHub tab lists', () => {
     await waitFor(() => expect(rows()).toHaveLength(2))
 
     const setData = vi.fn()
-    fireEvent.dragStart(rows()[0]!, { dataTransfer: { setData, effectAllowed: 'none' } })
+    const clearData = vi.fn()
+    fireEvent.dragStart(rows()[0]!, { dataTransfer: { setData, clearData, effectAllowed: 'none' } })
+    expect(clearData).toHaveBeenCalledBefore(setData)
     expect(setData).toHaveBeenCalledWith(
       'text/plain',
       expect.stringContaining('Fix GitHub issue #142: Login form drops session on refresh'),
@@ -462,29 +399,20 @@ describe('the GitHub tab lists', () => {
   })
 })
 
-describe('remembering the last-selected tab (#417)', () => {
-  it('clicking Pull requests persists the choice via PUT /api/v1/ui-state', async () => {
+describe('the address chooses the list', () => {
+  it('clicking Pull requests changes the list without saving a tab preference', async () => {
     const sent = stubFetch()
     renderAt('/github')
     await waitFor(() => expect(rows()).toHaveLength(2))
-
     fireEvent.click(screen.getByRole('link', { name: /Pull requests/ }))
-
-    await waitFor(() =>
-      expect(sent.some((request) => request.method === 'PUT' && request.path === '/api/v1/ui-state')).toBe(
-        true,
-      ),
-    )
-    const put = sent.find((request) => request.method === 'PUT' && request.path === '/api/v1/ui-state')
-    expect(put?.body).toEqual({ githubView: 'prs' })
+    await waitFor(() => expect(rows().map(row => row.dataset.kind)).toEqual(['pr']))
+    expect(sent.filter(request => request.method === 'PUT' && request.path === '/api/v1/ui-state')).toEqual([])
   })
 
-  it('opening /github restores "prs" when that was the last-selected tab', async () => {
+  it('opening /github ignores a saved Pull requests tab', async () => {
     stubFetch({ 'GET /api/v1/ui-state': () => jsonResponse({ githubView: 'prs' }) })
     renderAt('/github')
-
-    await waitFor(() => expect(rows()).toHaveLength(1))
-    expect(rows()[0]?.dataset.kind).toBe('pr')
+    await waitFor(() => expect(rows().map(row => row.dataset.kind)).toEqual(['issue', 'issue']))
   })
 
   it('opening /github falls back to Issues when nothing was ever remembered', async () => {
@@ -496,9 +424,6 @@ describe('remembering the last-selected tab (#417)', () => {
   })
 
   it('clicking Issues while "prs" is remembered switches to Issues instead of bouncing back', async () => {
-    // The regression this guards: without eagerly patching the query cache on click, the
-    // index route would still read the stale "prs" remembered choice and redirect the click
-    // straight back to /github/prs, making the Issues tab unclickable.
     stubFetch({ 'GET /api/v1/ui-state': () => jsonResponse({ githubView: 'prs' }) })
     renderAt('/github/prs')
     await waitFor(() => expect(rows()).toHaveLength(1))
@@ -864,28 +789,6 @@ describe('the comment thread', () => {
     ])
   })
 
-  it('sends refresh=1 on the BARE /github route too, for the row whose summary is open', async () => {
-    // Keying the open thread off the `:n` route param alone would leave the list refreshing
-    // nothing, though an open row summary reads its thread. The refresh must follow what is rendered.
-    const threadRequests: string[] = []
-    stubFetch({ 'GET /api/v1/github?refresh=1': () => jsonResponse(GITHUB) })
-    const origFetch = globalThis.fetch
-    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
-      const path = String(input).replace('?archived=recent', '')
-      if (path.startsWith('/api/v1/github/comments/')) threadRequests.push(path)
-      return (origFetch as typeof fetch)(input, init as RequestInit)
-    })
-
-    renderAt('/github') // no :n at all
-    await waitFor(() => expect(rows()).toHaveLength(2))
-    await expandRow('142')
-    await waitFor(() => expect(threadRequests).toEqual(['/api/v1/github/comments/issue/142']))
-
-    fireEvent.click(document.querySelector<HTMLElement>('[data-slot="gh-refresh"]')!)
-
-    await waitFor(() => expect(threadRequests).toContain('/api/v1/github/comments/issue/142?refresh=1'))
-  })
-
   it('does not blank the open thread while refreshing it', async () => {
     let started = false
     let finish!: (response: Response) => void
@@ -1207,7 +1110,7 @@ describe('the unavailable forge state', () => {
     await waitFor(() =>
       expect(screen.getByRole('heading', { level: 2, name: 'GitHub is unavailable here' })).toBeTruthy(),
     )
-    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests · All open')
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Issues and pull requests')
     expect(screen.getByText('gh not installed')).toBeTruthy()
     // One fast fetch now (#664): the single limit=50 load is what proved the forge unreachable.
     expect(sent.some((request) => request.path === '/api/v1/github?limit=50')).toBe(true)
@@ -1448,15 +1351,16 @@ describe('issue linked tasks (#750)', () => {
     expect(await screen.findByText('Task destination')).toBeTruthy()
   })
 
-  it('lists diagnosis and fix separately, newest first, with archived history and no duplicate or foreign tasks', async () => {
+  it.each(['demo', 'old'])('lists diagnosis and fix separately, newest first, including history saved under acme/%s but no duplicate or foreign tasks', async (name) => {
     stubFetch({ 'GET /api/v1/run-summaries': () => jsonResponse([
-      task('diagnosis', { archived: true, referencedIssueUrl: ISSUE_142.url }),
+      task('diagnosis', { archived: true, referencedIssueUrl: ISSUE_142.url.replace('/demo/', `/${name}/`) }),
       task('fix', { status: RUN_STATUS.running, createdAt: '2026-10-01T12:00:00Z' }),
       task('fix', { status: RUN_STATUS.running, createdAt: '2026-10-01T12:00:00Z' }),
       task('foreign', { referencedIssueUrl: 'https://github.com/other/repo/issues/142' }),
       task('pr-only', { issueNumber: undefined, prNumber: 142 }),
     ]) })
-    renderAt('/github/issues/142')
+    const client = renderAt('/github/issues/142')
+    client.setQueryData(queryKeys.health, { ...health(['claude']), repo: { remote: `git@github.com:acme/${name}.git` } })
     await expand()
     await screen.findByRole('heading', { name: 'Linked tasks (2)' })
     const links = within(linked()).getAllByRole('link')

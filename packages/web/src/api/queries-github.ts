@@ -1,6 +1,6 @@
 import { githubAccessLost, githubPoll, githubPagesPoll, githubSync } from './github-sync'
 import { useEffect, useMemo } from 'react'
-import { queryOptions, useInfiniteQuery, useQueries, useQuery, useQueryClient, type InfiniteData, type QueryFunctionContext } from '@tanstack/react-query'
+import { queryOptions, useInfiniteQuery, useQueries, useQuery, useQueryClient, type InfiniteData, type QueryClient, type QueryFilters, type QueryFunctionContext } from '@tanstack/react-query'
 import { REFERENCE_STATUS_MAX } from '@open-mercato/cezar-api-client/contract/github'
 import { queryScope } from '@open-mercato/cezar-api-client/utils/project-scope'
 import type { GithubChecksData, GithubData, GithubRefStatusData } from '@open-mercato/cezar-api-client'
@@ -214,13 +214,46 @@ export function useGithubSearch(kind: 'issue' | 'pr', query: string, enabled = t
   return useProjectGithubSearch(queryScope(), kind, query, enabled)
 }
 
-const REF_STATUS_MAX = REFERENCE_STATUS_MAX
+type ReferenceBucket = { hostId?: string | undefined; projectId: string; prs: Set<number>; issues: Set<number> }
 
-function cappedNumbers(numbers: Iterable<number>): number[] {
-  return [...numbers]
-    .sort((a, b) => b - a)
-    .slice(0, REF_STATUS_MAX)
-    .sort((a, b) => a - b)
+function groupReferences(refs: readonly ReferenceStatusRequest[]) {
+  const byOwner = new Map<string, ReferenceBucket>()
+  for (const ref of refs) {
+    const ownerKey = ref.hostId === undefined ? ref.projectId : `host:${ref.hostId}\u0000${ref.projectId}`
+    const bucket = byOwner.get(ownerKey) ?? {
+      ...(ref.hostId === undefined ? {} : { hostId: ref.hostId }),
+      projectId: ref.projectId,
+      prs: new Set<number>(),
+      issues: new Set<number>(),
+    }
+    bucket[ref.kind === 'PR' ? 'prs' : 'issues'].add(ref.number)
+    byOwner.set(ownerKey, bucket)
+  }
+  return [...byOwner.values()]
+}
+
+/** A long history contributes only its newest numbers, before other surfaces add theirs. */
+export function newestReferences(refs: readonly ReferenceStatusRequest[]): readonly ReferenceStatusRequest[] {
+  if (refs.length <= REFERENCE_STATUS_MAX) return refs
+  const newest = (numbers: Set<number>) => [...numbers].sort((a, b) => b - a).slice(0, REFERENCE_STATUS_MAX)
+  return groupReferences(refs).flatMap(({ prs, issues, ...owner }) => [
+    ...newest(prs).map(number => ({ ...owner, kind: 'PR' as const, number })),
+    ...newest(issues).map(number => ({ ...owner, kind: 'Issue' as const, number })),
+  ])
+}
+
+/** Each kind has its own cap. Fill the newest batch first so paging in older items keeps full
+ *  batches and their query keys. Within each batch the API gets the numbers in ascending order. */
+function referenceBatches({ prs, issues, ...owner }: ReferenceBucket) {
+  const descending = (numbers: Set<number>) => [...numbers].sort((a, b) => b - a)
+  const pulls = descending(prs)
+  const tickets = descending(issues)
+  const batches = []
+  for (let i = 0; i < Math.max(prs.size, issues.size); i += REFERENCE_STATUS_MAX) {
+    const end = i + REFERENCE_STATUS_MAX
+    batches.push({ ...owner, prs: pulls.slice(i, end).reverse(), issues: tickets.slice(i, end).reverse() })
+  }
+  return batches
 }
 
 /**
@@ -239,9 +272,24 @@ export function refStatusRecheckAfter(data: GithubRefStatusData | undefined): nu
   return data.recheckAfterMs
 }
 
+// A failed fetch also sets isInvalidated. Mark only the active batches that Refresh
+// starts now, not a later retry, poll, focus read or mount of the same query.
+const forcedBatches = new WeakSet<readonly unknown[]>()
+
+export function refreshGithubReaders(client: QueryClient, filters: QueryFilters) {
+  const active = { ...filters, type: 'active' as const }
+  const batches = client.getQueryCache().findAll(active).filter(query => query.queryKey[2] === 'ref-status')
+  for (const batch of batches) forcedBatches.add(batch.queryKey)
+  try {
+    return client.invalidateQueries(active)
+  } finally {
+    // Invalidation starts the readers synchronously. A paused reader must not keep the flag.
+    for (const batch of batches) forcedBatches.delete(batch.queryKey)
+  }
+}
+
 /**
- * Status for every PR/issue chip a surface is painting, in as few requests as there are projects
- * on screen.
+ * Status for every PR/issue chip on screen, in bounded batches per project.
  */
 export function useReferenceStatuses(
   refs: readonly ReferenceStatusRequest[],
@@ -252,24 +300,7 @@ export function useReferenceStatuses(
     .sort()
     .join('|')
   const groups = useMemo(() => {
-    const byOwner = new Map<string, { hostId?: string | undefined; projectId: string; prs: Set<number>; issues: Set<number> }>()
-    for (const ref of refs) {
-      const ownerKey = ref.hostId === undefined ? ref.projectId : `host:${ref.hostId}\u0000${ref.projectId}`
-      const bucket = byOwner.get(ownerKey) ?? {
-        ...(ref.hostId === undefined ? {} : { hostId: ref.hostId }),
-        projectId: ref.projectId,
-        prs: new Set<number>(),
-        issues: new Set<number>(),
-      }
-      bucket[ref.kind === 'PR' ? 'prs' : 'issues'].add(ref.number)
-      byOwner.set(ownerKey, bucket)
-    }
-    return [...byOwner.values()].map((bucket) => ({
-      ...(bucket.hostId === undefined ? {} : { hostId: bucket.hostId }),
-      projectId: bucket.projectId,
-      prs: cappedNumbers(bucket.prs),
-      issues: cappedNumbers(bucket.issues),
-    }))
+    return groupReferences(refs).flatMap(referenceBatches)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `signature` IS the content of `refs`
   }, [signature])
 
@@ -277,10 +308,10 @@ export function useReferenceStatuses(
     combine: answers => answers.map(({ data, error }) => ({ data, error })),
     queries: groups.map((group) => ({
       queryKey: queryKeys.githubRefStatus(group.projectId, group.prs, group.issues, group.hostId),
-      queryFn: ({ signal }: { signal: AbortSignal }) =>
+      queryFn: ({ signal, queryKey }: QueryFunctionContext) =>
         getGithubRefStatus(
           group.projectId,
-          { prs: group.prs, issues: group.issues },
+          { prs: group.prs, issues: group.issues, refresh: forcedBatches.delete(queryKey) },
           { signal, ...(group.hostId === undefined ? {} : { hostId: group.hostId }) },
         ),
       // A retired batch must not mask a newer answer when the visible set changes back.

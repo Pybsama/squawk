@@ -2,15 +2,14 @@ import { useMutation, useQueryClient, type InfiniteData } from '@tanstack/react-
 import type { GithubData } from '@open-mercato/cezar-api-client'
 
 import { getGithub } from '@/api/client'
-import { queryKeys } from '@/api/queries'
+import { queryKeys, refreshGithubReaders } from '@/api/queries'
 import type { GithubPageParam } from '@/api/github-pages'
 import { toast } from '@/components/ui/toaster'
 
 import { GITHUB_PAGE_SIZE } from './github-sidebar-model'
 import { refetchExactItem, type ExactTarget } from './use-github-selection'
 
-/** Refresh the first page and its mounted readers. Both an expanded row and a
- * detail page mount a comments query, including when there is no number in the URL. */
+/** Refresh the first page and its mounted readers. Only the detail mounts a comments query. */
 export function useGithubRefresh() {
   const client = useQueryClient()
   return useMutation({
@@ -24,16 +23,16 @@ export function useGithubRefresh() {
       await client.cancelQueries({ queryKey: key, exact: true })
       client.setQueryData<InfiniteData<GithubData, GithubPageParam>>(key, { pages: [data], pageParams: [{}] })
 
-      // The server evicts these on list refresh. Mounted readers send refresh=1
-      // even on a list fallback. Cancel pending initial reads before invalidation.
+      // A list refresh does not evict reference status. Ask the mounted batches for a
+      // fresh read too, after cancelling any initial reads that could overwrite it.
       const dependent = {
         queryKey: key.slice(0, 2),
         predicate: ({ queryKey }: { queryKey: readonly unknown[] }) =>
-          ['comments', 'comment-counts', 'checks', 'search'].includes(String(queryKey[2])),
+          ['comments', 'comment-counts', 'checks', 'search', 'ref-status'].includes(String(queryKey[2])),
       }
       client.removeQueries({ ...dependent, type: 'inactive' })
       await client.cancelQueries(dependent)
-      void client.invalidateQueries({ ...dependent, type: 'active' })
+      void refreshGithubReaders(client, dependent)
     },
     onError: (error) => toast(error.message, { tone: 'danger' }),
   })

@@ -9,10 +9,11 @@ import {
   appLoginReason,
   filterCounts,
   issueNumbersWithTask,
+  type GithubTaskRepo,
 } from './github-sidebar-model'
 
 /**
- * What the filter list and the filter pills both read: the shared open list, the
+ * What the filter chips read: the shared open list, the
  * project's runs (for the task join) and the two qualifier searches, reduced to counts.
  *
  * `scope` is the EXPLICIT project scope, so these reads share the entries the GitHub view fills.
@@ -21,7 +22,7 @@ import {
  * (capped at 50 hits) — never a request per PR. Searches wait for the list to say the forge is
  * available, so a repo without `gh` costs nothing.
  */
-export function useGithubFilterModel(scope: string) {
+export function useGithubFilterModel(scope: string, repo: GithubTaskRepo) {
   // Every loaded page, flattened: presets count what is loaded and say `N+` until a side is done.
   const gh = useProjectGithubPages(scope, GITHUB_PAGE_SIZE).data
   const forge = gh?.available === true
@@ -29,8 +30,8 @@ export function useGithubFilterModel(scope: string) {
   const review = useProjectGithubSearch(scope, 'pr', REVIEW_QUERY, forge)
   const failing = useProjectGithubSearch(scope, 'pr', FAILING_QUERY, forge)
   const tasks = useMemo(
-    () => (runs.data ? issueNumbersWithTask(runs.data, gh?.repo, scope) : null),
-    [runs.data, gh?.repo, scope],
+    () => (runs.data ? issueNumbersWithTask(runs.data, repo, scope) : null),
+    [runs.data, repo, scope],
   )
   const counts = useMemo(
     () => filterCounts({ gh, tasks, review: review.data, failing: failing.data }),

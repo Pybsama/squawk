@@ -7,31 +7,19 @@ import {
 import type { RunSummary } from '@open-mercato/cezar-api-client'
 
 import { GITHUB_PAGE_SIZE, githubSideExhausted } from '@/api/github-pages'
-import { isOwnedWorker } from '@/lib/task-groups'
-import { taskReferences } from '@/lib/tasks-table'
+import { isFinishedOrArchived, isOwnedWorker } from '@/lib/task-groups'
+import { isOwnRepoReference, taskReferences } from '@/lib/tasks-table'
+
+import type { GithubFilter, GithubListView, GithubRowId } from './github-filter-names'
+export type { GithubFilter } from './github-filter-names'
 
 /**
- * The GitHub view's own sidebar list (#622): which filters exist, what URL each one is, and how
- * its count is derived. Pure and React-free on purpose — the desktop sidebar, the mobile filter
- * screen and the main list all read the SAME rules from here, so a row's count and the list it
- * opens can never disagree about what "Has a task" or "Review requested" means.
- *
+ * A chip and its list share the rules for the URL, the task join and the counts.
  * Nothing here invents data. A count is `null` (unknown) when its source has not answered, and a
  * lower bound (`atLeast`) when its source is incomplete: a list preset while its side still has
  * pages to load (hearsay-tools/cezarion#1183), and a qualifier search at the server's
  * `GITHUB_SEARCH_MAX` hits. The two tab totals are the server's exact open counts.
  */
-
-export type GithubListView = 'issues' | 'prs'
-
-export const ISSUE_FILTERS = ['assigned', 'no-task', 'has-task', 'all'] as const
-export const PR_FILTERS = ['review', 'mine', 'failing', 'all'] as const
-export type IssueFilter = (typeof ISSUE_FILTERS)[number]
-export type PrFilter = (typeof PR_FILTERS)[number]
-export type GithubFilter = IssueFilter | PrFilter
-
-/** The row ids (`data-gh-filter`): `all` is the Issues row, `all-prs` its pull-request twin. */
-export type GithubRowId = 'assigned' | 'no-task' | 'has-task' | 'all' | 'review' | 'mine' | 'failing' | 'all-prs'
 
 /** Rows per side per list page (hearsay-tools/cezarion#1183). */
 export { GITHUB_PAGE_SIZE }
@@ -49,13 +37,6 @@ export function searchQueryFor(filter: GithubFilter | null): string | null {
   return filter === 'review' ? REVIEW_QUERY : filter === 'failing' ? FAILING_QUERY : null
 }
 
-/** `null` = no `filter` param at all; an unknown or foreign-view value falls back to `all`. */
-export function parseGithubFilter(view: GithubListView, raw: string | null): GithubFilter | null {
-  if (raw === null) return null
-  const allowed: readonly string[] = view === 'issues' ? ISSUE_FILTERS : PR_FILTERS
-  return allowed.includes(raw) ? (raw as GithubFilter) : 'all'
-}
-
 /** The list narrows the URL carries beside `?filter=` (hearsay-tools/squawk#4390): the search
  *  text and each label. A reload or a copied link keeps them. */
 export const GITHUB_NARROW_KEYS = ['q', 'label'] as const
@@ -69,8 +50,7 @@ export function githubListNarrows(params: URLSearchParams): string {
   return narrows.toString()
 }
 
-/** The list (or, with `number`, detail) path. A filter is always written explicitly so a bare
- *  `/github` keeps its own meaning (the remembered tab on desktop).
+/** The list (or, with `number`, detail) path. A selected filter is written explicitly.
  *  `narrows` (from `githubListNarrows`) follows it, so the link opens the same narrowed list. */
 export function githubFilterPath(view: GithubListView, filter: GithubFilter | null, number?: number, tail = '', narrows = ''): string {
   const base = view === 'issues' ? '/github' : '/github/prs'
@@ -89,26 +69,6 @@ export function filterForRow(id: GithubRowId): { view: GithubListView; filter: G
   if (id === 'all-prs') return { view: 'prs', filter: 'all' }
   return { view: id === 'review' || id === 'mine' || id === 'failing' ? 'prs' : 'issues', filter: id }
 }
-
-export const ISSUE_ROWS: readonly { id: GithubRowId; label: string }[] = [
-  { id: 'assigned', label: 'Assigned to me' },
-  { id: 'no-task', label: 'No task yet' },
-  { id: 'has-task', label: 'Has a task' },
-  { id: 'all', label: 'All open' },
-]
-/** The board draws three pull-request filters; "All open" is kept on purpose (owner's call,
- *  2026-10-01) as the PR twin of the Issues row, so every open PR is also a sidebar row. */
-export const PR_ROWS: readonly { id: GithubRowId; label: string }[] = [
-  { id: 'review', label: 'Review requested' },
-  { id: 'mine', label: 'Mine' },
-  { id: 'failing', label: 'Checks failing' },
-  { id: 'all-prs', label: 'All open' },
-]
-
-/** The filter's name as the main header's title says it ("Issues · No task yet"). */
-export const ACTIVE_FILTER_LABEL: Record<GithubFilter, string> = Object.fromEntries(
-  [...ISSUE_ROWS, ...PR_ROWS].map((row) => [row.id, row.label]),
-) as Record<GithubFilter, string>
 
 export interface FilterCount {
   value: number
@@ -138,13 +98,17 @@ export const appLoginReason = (viewerLogin: string | undefined): string | null =
 const sameLogin = (a: string | undefined, b: string | undefined) =>
   a !== undefined && b !== undefined && a.toLowerCase() === b.toLowerCase()
 
-/** `https://host/owner/name/issues/N` → `owner/name` (lower-cased), or null when unparseable. */
-function repoOfUrl(url: string): string | null {
+/** Task URLs can predate a rename. Keep the remote alongside GitHub's current name. */
+export type GithubTaskRepo = string | readonly [current: string, remote: string] | undefined
+
+export function githubTaskRepo(base: string | undefined, repo: string | undefined): GithubTaskRepo {
+  if (!base || !repo) return base
   try {
-    const parts = new URL(url).pathname.split('/').filter(Boolean)
-    return parts.length >= 2 ? `${parts[0]}/${parts[1]}`.toLowerCase() : null
+    const remote = new URL(base)
+    if (remote.pathname.toLowerCase() === `/${repo.toLowerCase()}`) return base
+    return [`${remote.origin}/${repo}`, base]
   } catch {
-    return null
+    return base
   }
 }
 
@@ -160,19 +124,21 @@ function repoOfUrl(url: string): string | null {
  */
 export function issueNumbersWithTask(
   runs: readonly RunSummary[],
-  repo: string | undefined,
+  repo: GithubTaskRepo,
   projectId: string | undefined,
 ): Set<number> {
   return new Set(runs.filter((run) => !run.archived)
     .flatMap((run) => ownIssueNumbers(run, repo, projectId)))
 }
 
-function ownIssueNumbers(run: RunSummary, repo: string | undefined, projectId: string | undefined): number[] {
-  const own = repo?.toLowerCase()
-  return taskReferences(run, undefined, projectId)
-    .filter((reference) => reference.kind === 'Issue'
-      && (!reference.url || (own !== undefined && repoOfUrl(reference.url) === own)))
-    .map((reference) => reference.number)
+function ownIssueNumbers(run: RunSummary, repo: GithubTaskRepo, projectId: string | undefined): number[] {
+  return ownReferences(run, repo, projectId).filter(ref => ref.kind === 'Issue').map(ref => ref.number)
+}
+
+function ownReferences(run: RunSummary, repo: GithubTaskRepo, projectId: string | undefined) {
+  return taskReferences(run, undefined, projectId).filter(ref =>
+    typeof repo === 'object' ? repo.some(base => isOwnRepoReference(ref, base)) : isOwnRepoReference(ref, repo),
+  )
 }
 
 /** Parent and ordinary task history for an issue, including archived runs. Input is the project's runs
@@ -180,7 +146,7 @@ function ownIssueNumbers(run: RunSummary, repo: string | undefined, projectId: s
 export function linkedIssueTasks(
   runs: readonly RunSummary[],
   number: number,
-  repo: string | undefined,
+  repo: GithubTaskRepo,
   projectId: string | undefined,
 ): RunSummary[] {
   const tasks = new Map<string, RunSummary>()
@@ -191,19 +157,22 @@ export function linkedIssueTasks(
     Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.id.localeCompare(b.id))
 }
 
-/** The newest live task of each of this repo's issues: non-archived parent tasks, joined by the
- *  rule `linkedIssueTasks` uses. A list row shows this task's state. */
-export function newestIssueTasks(
-  runs: readonly RunSummary[],
-  repo: string | undefined,
-  projectId: string | undefined,
-): Map<number, RunSummary> {
-  const newest = new Map<number, RunSummary>()
+/** A newer result must never hide work still in progress on the same item. */
+export function preferredTask(current: RunSummary | undefined, other: RunSummary): RunSummary {
+  if (!current) return other
+  const finished = isFinishedOrArchived(current)
+  if (finished !== isFinishedOrArchived(other)) return finished ? other : current
+  return Date.parse(other.createdAt) > Date.parse(current.createdAt) ? other : current
+}
+
+/** Join the project's tasks once, not once per row. A task may name several items. */
+export function newestItemTasks(runs: readonly RunSummary[], repo: GithubTaskRepo, projectId: string | undefined) {
+  const newest = { issue: new Map<number, RunSummary>(), pr: new Map<number, RunSummary>() }
   for (const run of runs) {
     if (run.archived || isOwnedWorker(run)) continue
-    for (const number of ownIssueNumbers(run, repo, projectId)) {
-      const current = newest.get(number)
-      if (!current || Date.parse(run.createdAt) > Date.parse(current.createdAt)) newest.set(number, run)
+    for (const { kind, number } of ownReferences(run, repo, projectId)) {
+      const tasks = kind === 'PR' ? newest.pr : newest.issue
+      tasks.set(number, preferredTask(tasks.get(number), run))
     }
   }
   return newest
@@ -230,6 +199,15 @@ function fromSearch(data: GithubSearchData | undefined): FilterCount | null {
   return { value: data.items.length, bound: data.truncated ? 'atLeast' : 'exact' }
 }
 
+/** Unlike a preset, All open can use the server total even before the last page. */
+export function openCount(gh: GithubData, view: GithubListView): FilterCount {
+  const total = view === 'prs' ? gh.prsTotal : gh.issuesTotal
+  return {
+    value: total ?? gh[view].length,
+    bound: total === undefined && !githubSideExhausted(gh, view) ? 'atLeast' : 'exact',
+  }
+}
+
 export function filterCounts({ gh, tasks, review, failing }: CountInputs): Record<GithubRowId, FilterCount | null> {
   const none: Record<GithubRowId, FilterCount | null> = {
     assigned: null, 'no-task': null, 'has-task': null, all: null, review: fromSearch(review),
@@ -243,8 +221,8 @@ export function filterCounts({ gh, tasks, review, failing }: CountInputs): Recor
   const withTask = tasks ? gh.issues.filter((issue) => tasks.has(issue.number)).length : null
   return {
     ...none,
-    all: listed(gh.issuesTotal ?? gh.issues.length, false),
-    'all-prs': listed(gh.prsTotal ?? gh.prs.length, false),
+    all: openCount(gh, 'issues'),
+    'all-prs': openCount(gh, 'prs'),
     assigned: gh.viewerLogin
       ? listed(gh.issues.filter((issue) => issue.assignees?.some((login) => sameLogin(login, gh.viewerLogin))).length, issuesCapped)
       : null,

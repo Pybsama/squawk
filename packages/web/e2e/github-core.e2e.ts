@@ -28,28 +28,20 @@ let baseUrl: GitHubFixture['baseUrl']
 let forgeAvailable: GitHubFixture['forgeAvailable']
 let api: GitHubFixture['api']
 let scoped: GitHubFixture['scoped']
-let rememberGithubView: GitHubFixture['rememberGithubView']
 let openGitHub: GitHubFixture['openGitHub']
 let clickGitHubTab: GitHubFixture['clickGitHubTab']
 
 beforeAll(async () => {
-  ({ browser, baseUrl, forgeAvailable, api, scoped, rememberGithubView, openGitHub, clickGitHubTab } = await createGitHubFixture(sessionId))
+  ({ browser, baseUrl, forgeAvailable, api, scoped, openGitHub, clickGitHubTab } = await createGitHubFixture(sessionId))
 })
 
-beforeEach(async () => {
-  await rememberGithubView('issues')
+beforeEach(() => {
   browser.setViewport(DESKTOP.width, DESKTOP.height)
   browser.goto('about:blank')
 })
 
-afterAll(async () => {
-  try {
-    browser?.close()
-  } finally {
-    // Tests in this file click the Pull requests tab, which persists githubView: 'prs' on the
-    // shared server; reset it so later specs in a shuffled shard do not inherit it.
-    await rememberGithubView?.('issues')
-  }
+afterAll(() => {
+  browser?.close()
 })
 
 describe('the GitHub tab against the live dry-run server', () => {
@@ -67,13 +59,13 @@ describe('the GitHub tab against the live dry-run server', () => {
     expect(gh.available).toBe(true)
 
     await openGitHub('/github')
-    clickGitHubTab('/github')
     browser.waitForFunction(
-      `document.querySelectorAll('[data-slot="gh-row"]').length === ${gh.issues.length}`,
+      `document.querySelectorAll('[data-slot="gh-list"] [data-slot="gh-row"]').length === ${gh.issues.length}`,
     )
 
-    expect(browser.text('[data-slot="gh-tabs"]')).toContain(`Issues · ${gh.issues.length}`)
-    expect(browser.text('[data-slot="gh-tabs"]')).toContain(`Pull requests · ${gh.prs.length}`)
+    expect(browser.text('[data-gh-filter="all"] [data-slot="gh-filter-count"]')).toBe(String(gh.issues.length))
+    expect(browser.text('[data-slot="gh-preview"] h2')).toContain(`Pull requests · ${gh.prs.length}`)
+    expect(browser.count('[data-slot="gh-preview"] [data-slot="gh-row"]')).toBe(Math.min(gh.prs.length, 10))
     expect(browser.text('[data-slot="gh-repo"]')).toBe(gh.repo)
 
     clickGitHubTab('/github/prs')
@@ -81,6 +73,8 @@ describe('the GitHub tab against the live dry-run server', () => {
       `document.querySelectorAll('[data-slot="gh-row"]').length === ${gh.prs.length}`,
     )
     expect(browser.url()).toBe(`${baseUrl}${scoped('/github/prs')}`)
+    expect(browser.text('[data-slot="gh-tabs"]')).toContain(`Issues · ${gh.issues.length}`)
+    expect(browser.text('[data-slot="gh-tabs"]')).toContain(`Pull requests · ${gh.prs.length}`)
 
     // Health answers after the github payload on this box — settle the forge-gated nav item
     // (an assertion of the gate on the tab's own page, and an honest screenshot).
@@ -95,15 +89,10 @@ describe('the GitHub tab against the live dry-run server', () => {
     if (!first) throw new Error('the dry-run catalog serves no issue')
 
     await openGitHub('/github')
-    clickGitHubTab('/github')
     browser.waitForFunction(
       `document.querySelector('[data-slot="gh-row"][data-number="${first.number}"]') !== null`,
     )
-    // A row opens its summary in place; the summary's Open link goes to the detail page.
     clickInView(browser, `[data-slot="gh-row"][data-number="${first.number}"]`)
-    const open = `[data-slot="gh-row"][data-number="${first.number}"] + [data-slot="gh-row-summary"] [data-action="gh-row-open"]`
-    browser.waitForFunction(`document.querySelector(${JSON.stringify(open)}) !== null`)
-    clickInView(browser, open)
 
     browser.waitForFunction(`document.querySelector('[data-slot="gh-detail-inner"]') !== null`)
     expect(browser.url()).toBe(`${baseUrl}${scoped(`/github/issues/${first.number}`)}`)
