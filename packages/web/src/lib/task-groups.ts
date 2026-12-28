@@ -1,3 +1,4 @@
+import { savedRunTitle } from '@open-mercato/cezar-api-client/contract/github-task-title'
 import { deriveAttention, needsYou } from './attention'
 import { hasBlockingOpenCard, openCardsOf } from '@open-mercato/cezar-api-client/contract/cards'
 import { isUnread } from '@open-mercato/cezar-api-client/contract/run-predicates'
@@ -126,7 +127,9 @@ export function isFinishedOrArchived(run: Parameters<typeof needsYou>[0]): boole
  *
  * `titleSummary ?? title`, per the server's contract (`api/types.ts`), except (#623) for malformed
  * auto/legacy summaries whose sentence punctuation was persisted without following whitespace.
- * Those fall back to the honest raw title at display time; persisted state is never rewritten.
+ * Those and missing summaries use the saved title, stripping the old generated GitHub wrapper.
+ * All display readers, including the rename editor, start with the same visible text. Opening or
+ * accepting an unchanged draft does not write it back. Tower adds collision codes separately.
  * User and marker titles remain byte-for-byte authoritative.
  *
  * `??`, not `||`: the server never stores an empty summary (trimmed, 1–300 chars), so only
@@ -140,10 +143,7 @@ export function isFinishedOrArchived(run: Parameters<typeof needsYou>[0]): boole
 export type RunTitleInput = Pick<RunSummary, 'title' | 'titleSummary' | 'titleOrigin'>
 
 export function runTitle(run: RunTitleInput): string {
-  const summary = run.titleSummary
-  if (summary === undefined) return run.title
-  const protectedTitle = run.titleOrigin === 'user' || run.titleOrigin === 'marker'
-  return !protectedTitle && /[.!?][A-Z]/.test(summary) ? run.title : summary
+  return savedRunTitle(run)
 }
 
 /**

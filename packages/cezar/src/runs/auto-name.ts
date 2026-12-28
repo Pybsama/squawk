@@ -7,6 +7,7 @@ import { RUNNER_FACTS } from '../core/runner-facts.ts';
 import { resolveRunnerId } from '../core/runner-registry.ts';
 import { parseStructured } from '../core/structured-output.ts';
 import type { ProviderId } from '../core/provider-auth.ts';
+import { githubTaskIntent } from './run-title.ts';
 import { extractTaskRefs, refineTaskRefs, titleRefNumber, type TaskRefs } from './task-refs.ts';
 
 /**
@@ -58,7 +59,7 @@ export const NAMER_SYSTEM_PROMPT =
   'naming the task INTENT (e.g. "implementing cr fixes", "verifying pr ui"), at most 40 characters, no ' +
   'trailing period, and NEVER a restatement of an assistant reply. When the task is about a GitHub pull ' +
   'request or issue, set "pr" or "issue" to that number and do NOT repeat the number inside the title ' +
-  'text. Never invent a number that is not in the task.';
+  'text. Prefer the specific requested action and subject over skill names and generic workflow steps. Never invent a number that is not in the task.';
 
 const namerResponseSchema = z.object({
   title: z.string().min(1),
@@ -85,13 +86,14 @@ export interface NameResult {
 /** The `[cez-namer]` marker lets the HSQ_DRY_RUN mock recognize a naming call. */
 export function buildNamerPrompt(ctx: NamerContext): string {
   const refs = advisoryRefs(ctx);
+  const intent = githubTaskIntent(ctx.task, 500);
   const lines = [
     '[cez-namer] Name this task.',
     '',
     ...(ctx.skillName ? [`Selected skill: /${ctx.skillName}`] : []),
     ...(ctx.skillDescription ? [`Skill description: ${ctx.skillDescription}`] : []),
     'Task:',
-    clip(ctx.task, 500),
+    clip(intent ? `${intent}\n${ctx.task}` : ctx.task, 500),
   ];
   if (refs.length) lines.push('', `References found programmatically (advisory): ${refs.join(', ')}`);
   if (ctx.turnText) lines.push('', 'Latest progress (context only — do not quote it):', clip(ctx.turnText, 400));
@@ -153,11 +155,11 @@ export type ResolveProfileEnv = (repoRoot: string, provider: ProviderId, profile
 
 /**
  * The one-shot runner call: never throws, never blocks a run — every failure
- * path (runner error, timeout, junk twice) answers null and the caller keeps
+ * path (runner error, timeout, junk twice) returns a fixed diagnostic and the caller keeps
  * the heuristic title. `namerModel` is a Claude alias, so it is passed only
  * to a runner that takes Claude model aliases (the `plannerModel` precedent).
  */
-export async function generateRunName(repoRoot: string, ctx: NamerContext, home: Home, createRunner: RunnerFactory, resolveProfileEnvForRoot: ResolveProfileEnv): Promise<NameResult | null> {
+export async function generateRunName(repoRoot: string, ctx: NamerContext, home: Home, createRunner: RunnerFactory, resolveProfileEnvForRoot: ResolveProfileEnv): Promise<NameResult | { failure: 'timeout' | 'runner unavailable' | 'invalid response' }> {
   try {
     const config = await loadConfig(repoRoot, home);
     // A preserved unknown default names as the registered runner. The stored id stays.
@@ -168,7 +170,8 @@ export async function generateRunName(repoRoot: string, ctx: NamerContext, home:
     // a model call like any other, and billing it to the personal subscription for a work
     // project is the exact confusion accounts exist to remove.
     const { env: profileEnv } = await resolveProfileEnvForRoot(repoRoot, namer, undefined, process.env, home);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; ; attempt++) {
+      let failure: 'timeout' | 'runner unavailable' | 'invalid response' = 'invalid response';
       const result = await runner.run({
         systemPrompt: NAMER_SYSTEM_PROMPT,
         userPrompt: buildNamerPrompt(ctx),
@@ -182,14 +185,17 @@ export async function generateRunName(repoRoot: string, ctx: NamerContext, home:
         // through HSQ_MOCK_ARGS_FILE; the namer's bookkeeping call must not
         // interleave lines into that file.
         env: { ...profileEnv, HSQ_MOCK_ARGS_FILE: '' },
+      }, event => {
+        if (event.type === 'error') failure = /timed out|timeout/i.test(event.message) ? 'timeout' : 'runner unavailable';
       });
       const composed = composeNameResult(result.text, ctx);
       if (composed) return composed;
+      if (attempt === 1) return { failure };
     }
-  } catch {
-    // runner unavailable / crashed — the heuristic title stays
+  } catch (error) {
+    const timeout = error instanceof Error && /timed out|timeout/i.test(error.message);
+    return { failure: timeout ? 'timeout' : 'runner unavailable' };
   }
-  return null;
 }
 
 /**
@@ -208,6 +214,6 @@ export function composeNameResult(rawText: string, ctx: NamerContext): NameResul
   const checked = crossCheckRefs(parsed, ctx.task, refs);
   const refNumber = checked.prNumber ?? checked.issueNumber ?? titleRefNumber(refs);
   const titleSummary = postValidateTitle(parsed.title, refNumber);
-  if (!titleSummary || titleSummary === String(refNumber ?? '')) return null;
+  if (!titleSummary || titleSummary === `${refNumber}:`) return null;
   return { titleSummary, ...checked };
 }
