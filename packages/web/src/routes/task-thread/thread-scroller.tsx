@@ -10,6 +10,7 @@ import type { VirtualizerHandle } from 'virtua'
 import { flushSync } from 'react-dom'
 
 import { isCockpitE2e } from '@/lib/e2e-mode'
+import { isEditableTarget } from '@/lib/use-command-shortcut'
 import { SessionHeaderContext } from './session-header'
 import { dockedHeaderHeight } from './session-viewport'
 import {
@@ -67,6 +68,13 @@ const READER_GESTURE_MS = 600
 /** Movement one way before it counts as a direction, so a small reversal inside one gesture
  *  cannot fold and unfold the card again and again. */
 const READER_DIRECTION_SLOP_PX = 24
+
+// Space scrolls the transcript even from a focused row or link, but controls can use it themselves.
+function isShiftSpaceScroll(event: KeyboardEvent): boolean {
+  if (event.key !== ' ' || !event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false
+  if (event.defaultPrevented || event.isComposing || isEditableTarget(event.target)) return false
+  return !(event.target instanceof Element && event.target.closest('button, [role="button"], summary'))
+}
 
 /**
  * Stick-to-bottom, the jump pill, and the per-view scroll cache (spec §"Task thread").
@@ -714,7 +722,7 @@ export function useThreadScroll(
       else markDown()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key)) {
+      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || isShiftSpaceScroll(event)) {
         markGesture('up')
         unstick()
         if (!event.repeat && isNearHistoryStart(scroller)) loadOlder()

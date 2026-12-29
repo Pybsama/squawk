@@ -2071,14 +2071,15 @@ describe('#795 compatible measurement replay with the real virtua handle', () =>
 // hearsay-tools/cezarion#1601: Session activity folds while the reader scrolls up and restores on
 // the way down. Only the reader's own movement counts, so a pinned replay never folds it.
 describe('useThreadScroll — reader scroll signals (#1601)', () => {
-  function readerScroller(scrollHeight = 2_000) {
+  function readerScroller(initialHeight = 2_000) {
+    let scrollHeight = initialHeight
     const scroller = document.createElement('main')
     scroller.dataset.slot = 'main'
     Object.defineProperties(scroller, {
       // Arrival pins to the tail, with room to read up and down away from it.
       scrollTop: { value: 0, writable: true },
       clientHeight: { value: 400 },
-      scrollHeight: { value: scrollHeight },
+      scrollHeight: { get: () => scrollHeight },
     })
     const content = document.createElement('div')
     scroller.append(content)
@@ -2090,8 +2091,36 @@ describe('useThreadScroll — reader scroll signals (#1601)', () => {
       scroller.scrollTop = top
       fireEvent.scroll(scroller)
     }
-    return { scroller, hook, events, unsubscribe, moveTo }
+    const growTo = (height: number) => {
+      scrollHeight = height
+      act(() => hook.result.current.restickIfStuck())
+    }
+    return { scroller, hook, events, unsubscribe, moveTo, growTo }
   }
+
+  it('keeps the reading position when output arrives after Shift+Space', () => {
+    const { scroller, moveTo, growTo, events } = readerScroller()
+    const row = document.createElement('div')
+    scroller.append(row)
+
+    expect(fireEvent.keyDown(row, { key: ' ', shiftKey: true })).toBe(true)
+    moveTo(1_240)
+    growTo(2_300)
+
+    expect(scroller.scrollTop).toBe(1_240)
+    expect(events).toEqual([{ direction: 'up', distanceFromBottom: 360 }])
+  })
+
+  it.each(['textarea', 'button'])('still follows new output after Shift+Space on a %s', (tag) => {
+    const { scroller, growTo } = readerScroller()
+    const control = document.createElement(tag)
+    scroller.append(control)
+
+    fireEvent.keyDown(control, { key: ' ', shiftKey: true })
+    growTo(2_300)
+
+    expect(scroller.scrollTop).toBe(1_900)
+  })
 
   it('reports an upward reader scroll with its distance from the bottom', () => {
     const { scroller, events, moveTo } = readerScroller()
