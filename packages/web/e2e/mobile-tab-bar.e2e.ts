@@ -11,7 +11,7 @@ import { AgentBrowser, bootProjectForge, bootProjectId, squawkCli, fixtureServeE
 import { applyContrastQaVariant, contrastQaVariants, contrastSampleExpression, restoreContrastQaDefaults, type ContrastSample } from './contrast'
 import { spawnFixtureServer, stopFixtureServer, waitForFixtureServer } from './fixture-server'
 import { closeSheet, GROUND_SHEET, GROUND_TAB, groundRow, openGroundSheet, openSwitchSheet, SWITCH_SHEET, waitForSheetGone } from './phone-sheets.testkit'
-import { pathShown } from './route-shown'
+import { pathShown, urlShown } from './route-shown'
 // fixture-server starts: 1
 
 /**
@@ -109,6 +109,58 @@ function undersized(selector: string): unknown {
 const mobileVariants = contrastQaVariants.filter((variant) => variant.viewport.width === 360 && variant.density === 'comfortable')
 
 describe('mobile tab bar, Ground sheet and pushed task screen', () => {
+  it('opens Intake over a read result and returns to Hangar by history and by swipe', async () => {
+    expect(forge).toBe(true)
+    browser.setViewport(390, 844)
+    await browser.enableTouch()
+    openList()
+    const intake = scoped('/github')
+    const hangar = scoped('/finished')
+    const row = `[data-slot="hangar-read-row"][data-run-id="${RUN_ID}"]`
+    const hint = `document.querySelector('[data-slot="station-swipe"]')`
+    for (const control of ['title', 'menu']) {
+      const selector = `${row} [data-task-control="${control}"]`
+      browser.waitForFunction(`document.querySelector('${selector}') !== null`)
+      browser.evaluate(`document.querySelector('${selector}').scrollIntoView({ block: 'center' })`)
+      const { x, y } = waitForSettledSample<{ x: number; y: number }>(browser, `(() => {
+        const el = document.querySelector('${selector}')
+        if (!el) return null
+        const r = el.getBoundingClientRect(), x = Math.min(355, r.left + r.width / 2), y = r.top + r.height / 2
+        return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null
+      })()`, value => value !== null, selector)
+      const held = await browser.touchDrag([{ x, y }, { x: x - 45, y }, { x: x - 110, y }], {
+        whileDown: `${hint}?.hasAttribute('data-past') && { name: ${hint}.textContent, path: location.pathname }`,
+      })
+      expect(held).toEqual({ name: 'Intake', path: hangar })
+      pathShown(browser, intake)
+      expect(browser.count('[role="menu"]')).toBe(0)
+      if (control === 'title') browser.evaluate('history.back()')
+      else await browser.touchDrag([{ x: 180, y: 460 }, { x: 220, y: 460 }, { x: 320, y: 460 }])
+      pathShown(browser, hangar)
+      browser.waitForFunction(`document.querySelector('${row}') !== null`)
+    }
+  })
+
+  it('scrolls the Intake filters both ways without swiping back to Hangar', async () => {
+    browser.setViewport(390, 844)
+    await browser.enableTouch()
+    browser.goto(`${base}${scoped('/github')}`)
+    const strip = `document.querySelector('[data-slot="gh-filter-pills"]')`
+    const y = browser.waitForStable<number>(`(() => {
+      const filters = ${strip}
+      if (!filters || filters.scrollWidth <= filters.clientWidth) return null
+      const r = filters.getBoundingClientRect(), y = r.top + r.height / 2
+      return filters.contains(document.elementFromPoint(195, y)) ? y : null
+    })()`, { holdMs: 150, failure: 'No visible scrolling strip of issue filters' })
+    const points = [280, 220, 160, 100].map(x => ({ x, y }))
+    await browser.touchDrag(points)
+    const offset = waitForSettledSample<number>(browser, `${strip}.scrollLeft`)
+    expect(offset).toBeGreaterThan(0)
+    await browser.touchDrag(points.reverse())
+    expect(waitForSettledSample<number>(browser, `${strip}.scrollLeft`)).toBeLessThan(offset)
+    urlShown(browser, scoped('/github'))
+  })
+
   it('walks every view from the tab bar and the Ground sheet', () => {
     browser.setViewport(PHONE.width, PHONE.height)
     openList()
