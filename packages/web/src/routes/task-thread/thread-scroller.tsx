@@ -70,8 +70,8 @@ const READER_GESTURE_MS = 600
 const READER_DIRECTION_SLOP_PX = 24
 
 // Space scrolls the transcript even from a focused row or link, but controls can use it themselves.
-function isShiftSpaceScroll(event: KeyboardEvent): boolean {
-  if (event.key !== ' ' || !event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return false
+function isSpaceScroll(event: KeyboardEvent): boolean {
+  if (event.key !== ' ' || event.altKey || event.ctrlKey || event.metaKey) return false
   if (event.defaultPrevented || event.isComposing || isEditableTarget(event.target)) return false
   return !(event.target instanceof Element && event.target.closest('button, [role="button"], summary'))
 }
@@ -722,13 +722,14 @@ export function useThreadScroll(
       else markDown()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || isShiftSpaceScroll(event)) {
+      const space = isSpaceScroll(event)
+      if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (space && event.shiftKey)) {
         markGesture('up')
         unstick()
         if (!event.repeat && isNearHistoryStart(scroller)) loadOlder()
         else if (isNearHistoryPrefetch(scroller)) onPrefetchOlderRef.current?.()
       }
-      else if (['ArrowDown', 'PageDown', 'End'].includes(event.key)) {
+      else if (['ArrowDown', 'PageDown', 'End'].includes(event.key) || space) {
         markGesture('down')
         markDown()
       }

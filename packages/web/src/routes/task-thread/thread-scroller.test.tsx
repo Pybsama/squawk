@@ -2098,7 +2098,7 @@ describe('useThreadScroll — reader scroll signals (#1601)', () => {
     return { scroller, hook, events, unsubscribe, moveTo, growTo }
   }
 
-  it('keeps the reading position when output arrives after Shift+Space', () => {
+  it('keeps the reading position after Shift+Space until Space takes the reader back to the tail', () => {
     const { scroller, moveTo, growTo, events } = readerScroller()
     const row = document.createElement('div')
     scroller.append(row)
@@ -2109,15 +2109,30 @@ describe('useThreadScroll — reader scroll signals (#1601)', () => {
 
     expect(scroller.scrollTop).toBe(1_240)
     expect(events).toEqual([{ direction: 'up', distanceFromBottom: 360 }])
+
+    expect(fireEvent.keyDown(row, { key: ' ' })).toBe(true)
+    moveTo(1_900)
+    growTo(2_600)
+
+    expect(scroller.scrollTop).toBe(2_200)
+    expect(events.map((event) => event.direction)).toEqual(['up', 'down', 'tail'])
   })
 
-  it.each(['textarea', 'button'])('still follows new output after Shift+Space on a %s', (tag) => {
-    const { scroller, growTo } = readerScroller()
+  it.each(['textarea', 'button'])('ignores Shift+Space and Space on a %s', (tag) => {
+    const { scroller, moveTo, growTo } = readerScroller()
     const control = document.createElement(tag)
     scroller.append(control)
 
     fireEvent.keyDown(control, { key: ' ', shiftKey: true })
     growTo(2_300)
+
+    expect(scroller.scrollTop).toBe(1_900)
+
+    fireEvent.keyDown(scroller, { key: 'PageUp' })
+    moveTo(1_540)
+    fireEvent.keyDown(control, { key: ' ' })
+    moveTo(1_900)
+    growTo(2_600)
 
     expect(scroller.scrollTop).toBe(1_900)
   })
